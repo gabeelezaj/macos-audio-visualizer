@@ -27,6 +27,7 @@ enum RenderCheck {
             checkAnalyzerRecovers()
             try checkTrailsSurviveResizing()
             try checkFlashing()
+            try checkWaterfallInLoudMusic(directory: directory)
             try renderModes(to: directory)
         } catch {
             print("FAILED: \(error.localizedDescription)")
@@ -314,6 +315,71 @@ enum RenderCheck {
         check("the waveform keeps its height", typical > 0.8, "\(typical) of 2")
     }
 
+    /// A dense, loud master fills every band at once. Notes and colors have to survive that:
+    /// Waterfall used to burn out to a white slab with hard-edged blocks.
+    private static func checkWaterfallInLoudMusic(directory: String) throws {
+        // Album colors from opposite sides of the wheel, on top of the built-in palettes.
+        let album = Palette(id: Palette.albumID, name: "Album", stops: [
+            SIMD4(0.15, 0.04, 0.05, 1), SIMD4(0.95, 0.36, 0.40, 1), SIMD4(0.45, 1, 0.88, 1), SIMD4(0.86, 1, 0.98, 1)])
+        var burnt = (share: 0.0, name: ""), edge = (change: Float(0), name: "")
+        for palette in Palette.all.filter({ $0.name != "Mono" }) + [album] {
+            let result = try measureWaterfall(palette, directory: directory)
+            if CommandLine.arguments.contains("--verbose") {
+                print(palette.name, result)
+            }
+            if result.burnt > burnt.share { burnt = (result.burnt, palette.name) }
+            if result.edge > edge.change { edge = (result.edge, palette.name) }
+        }
+        check("Waterfall keeps its color in loud music", burnt.share < 0.03,
+              String(format: "at most %.1f%% burnt out, in %@", burnt.share * 100, burnt.name))
+        check("Waterfall's notes have soft edges", edge.change < 0.22,
+              String(format: "steepest edges change %.0f%% in 6 pixels, in %@", edge.change * 100, edge.name))
+    }
+
+    /// The share of the last few seconds that is nearly white, at its worst from the first
+    /// second on, and how abruptly brightness changes from one moment to the next.
+    private static func measureWaterfall(_ palette: Palette, directory: String) throws -> (burnt: Double, edge: Float) {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw RendererError.noDevice }
+        let renderer = try Renderer(device: device, shaderSource: ShaderLoader.source(), pixelFormat: .rgba16Float)
+        renderer.quality = .full
+        renderer.colorDrift = 0
+        renderer.mode = .spectrogram
+        renderer.trail = VisualMode.spectrogram.trail(softness: 0.5)
+        renderer.palette = palette
+        renderer.finishTransition()
+        let width = 1280, height = 720, target = try makeTarget(device, width, height)
+        let song = LoudMix(), analyzer = SpectrumAnalyzer(), ring = AudioRingBuffer()
+        var half = [Float16](repeating: 0, count: width * height * 4)
+        func light(_ x: Int, _ y: Int) -> Float {
+            let i = (y * width + x) * 4
+            return pow(min(1, max(0, Float(max(half[i], half[i + 1], half[i + 2])))), 1 / 2.2)
+        }
+        var worst = 0.0
+        for frame in 1...600 {
+            song.write(to: ring, frames: 800)
+            _ = renderer.renderOffscreen(analyzer.analyze(ring: ring, deltaTime: 1 / 60), delta: 1.0 / 60,
+                                         headroom: 3, into: target)
+            guard [90, 240, 600].contains(frame) else { continue }
+            try _ = write(target, to: "\(directory)/waterfall-loud-\(palette.name.lowercased())\(frame == 600 ? "" : "-\(frame)").png")
+            target.getBytes(&half, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            var burnt = 0, total = 0
+            for y in stride(from: 0, to: height, by: 3) {
+                for x in max(560, 1126 - frame * 2)..<1110 {
+                    let i = (y * width + x) * 4
+                    total += 1
+                    if min(half[i], half[i + 1], half[i + 2]) > 0.80 { burnt += 1 }
+                }
+            }
+            worst = max(worst, Double(burnt) / Double(total))
+        }
+        var changes: [Float] = []
+        for y in stride(from: 0, to: height, by: 3) {
+            for x in 560..<1110 { changes.append(abs(light(x + 3, y) - light(x - 3, y))) }
+        }
+        changes.sort()
+        return (worst, changes[changes.count * 999 / 1000])
+    }
+
     // MARK: - Pictures
 
     private static func renderModes(to directory: String) throws {
@@ -469,6 +535,52 @@ private final class SyntheticSong {
             }
             left[frame] = Float(l)
             right[frame] = Float(r)
+            position += 1
+        }
+        ring.write(left: left, right: right, count: frames)
+    }
+}
+
+/// A loud, crowded master at 130 BPM: stacked chords that move every beat, a busy lead,
+/// drums and cymbals, all pushed into a limiter.
+private final class LoudMix {
+    private var position = 0
+    private var phase = [Double](repeating: 0, count: 7)
+    private var noise: UInt64 = 0x9E3779B97F4A7C15
+    private let chords: [[Double]] = [[110, 220, 277.2, 329.6], [98, 196, 246.9, 293.7],
+                                      [130.8, 261.6, 329.6, 392], [87.3, 174.6, 220, 349.2]]
+    private let lead: [Double] = [880, 987.8, 1108.7, 880, 740, 659.3, 740, 1318.5]
+
+    func write(to ring: AudioRingBuffer, frames: Int) {
+        var left = [Float](repeating: 0, count: frames)
+        var right = left
+        for frame in 0..<frames {
+            let beat = Double(position) / 48_000 * 130 / 60
+            let inBeat = (beat - floor(beat)) * 60 / 130
+            let inHat = (beat * 4 - floor(beat * 4)) * 15 / 130
+            let inSnare = ((beat + 1) / 2 - floor((beat + 1) / 2)) * 120 / 130
+            // A saw-like tone: twelve harmonics is plenty to fill the picture.
+            func voice(_ index: Int, _ hertz: Double) -> Double {
+                phase[index] += hertz / 48_000
+                var sum = 0.0
+                for harmonic in 1...12 { sum += sin(2 * .pi * phase[index] * Double(harmonic)) / Double(harmonic) }
+                return sum
+            }
+            noise = noise &* 6364136223846793005 &+ 1442695040888963407
+            let white = Double(Int32(truncatingIfNeeded: noise >> 32)) / Double(Int32.max)
+            let chord = chords[Int(beat / 2) % chords.count]
+            var mix = 0.0, side = 0.0
+            for note in 0..<4 {
+                let tone = voice(note, chord[note]) * 0.16
+                mix += tone
+                side += note % 2 == 0 ? tone * 0.3 : -tone * 0.3
+            }
+            mix += voice(4, lead[Int(beat * 2) % lead.count]) * 0.16
+            phase[5] += (48 + 90 * exp(-inBeat * 38)) / 48_000
+            mix += 0.8 * sin(2 * .pi * phase[5]) * exp(-inBeat * 10)
+            mix += white * (0.07 + 0.25 * exp(-inHat * 40) + 0.5 * exp(-inSnare * 18))
+            left[frame] = Float(tanh((mix + side) * 1.4) * 0.9)
+            right[frame] = Float(tanh((mix - side) * 1.4) * 0.9)
             position += 1
         }
         ring.write(left: left, right: right, count: frames)

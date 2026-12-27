@@ -488,22 +488,30 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
     if (uv.x < now) {
         float age = 1.0 - uv.x / now;
         float row = u.spectrogramCursor - age * 0.985;
-        #define HEARD(dx, dy) dot(history.sample(historySampler, float2(uv.y + (dx) * texel.x, row + (dy) * texel.y)).rg, float2(0.5))
-        float value = HEARD(0.0, 0.0);
-        float slopeTime = HEARD(0.0, 1.5) - HEARD(0.0, -1.5);
-        float slopePitch = HEARD(1.0, 0.0) - HEARD(-1.0, 0.0);
-        // A wide, soft reading: the glow each note throws on the space around it.
-        float around = (HEARD(5.0, 3.0) + HEARD(-5.0, 3.0) + HEARD(5.0, -5.0) + HEARD(-5.0, -5.0)
-                      + HEARD(10.0, 0.0) + HEARD(-10.0, 0.0)) / 6.0;
+        // Never past the newest row: the texture wraps, so that would be the oldest sound.
+        float ahead = age * 0.985 / texel.y;
+        #define HEARD(dx, dy) dot(history.sample(historySampler, float2(uv.y + (dx) * texel.x, row + min(float(dy), ahead) * texel.y)).rg, float2(0.5))
+        // Sound starts and stops in an instant, which drawn literally is a wall of blocks.
+        // Reading a tenth of a second either side lets notes swell and fade into each other.
+        #define SOFT(dx) (HEARD(dx, 0.0) * 0.28 + (HEARD(dx, 3.0) + HEARD(dx, -3.0)) * 0.22 \
+                        + (HEARD(dx, 6.5) + HEARD(dx, -6.5)) * 0.14)
+        float value = SOFT(0.0);
+        // The wide, soft surroundings: the glow each note throws on the space around it.
+        float around = (HEARD(5.0, 4.0) + HEARD(-5.0, 4.0) + HEARD(5.0, -6.0) + HEARD(-5.0, -6.0)
+                      + SOFT(10.0) + SOFT(-10.0)) / 6.0;
+        #undef SOFT
         #undef HEARD
 
-        // Pitch picks the color and loudness the brightness, up to a pale hot core.
+        // Pitch picks the color. Loudness alone can't pick the brightness: in a crowded mix
+        // everything is loud, and it would all burn out to white. So loudness sets a base
+        // that stays clear of the top, and standing out from its neighbours does the rest.
         float3 tone = paletteColor(0.20 + uv.y * 0.36, u);
-        float shaped = pow(smoothstep(0.03, 0.95, value), 1.15);
-        float relief = clamp(slopeTime * 1.8 + slopePitch * 2.4, -0.60, 1.0);
-        color += tone * around * 0.16;
-        color += tone * shaped * 0.95 * (1.0 + relief);
-        color = mix(color, mix(tone, u.palette[3].rgb, 0.65) * 1.05, smoothstep(0.62, 1.05, value) * (0.45 + 0.35 * max(0.0, relief)));
+        float detail = value - around;
+        float base = pow(smoothstep(0.03, 1.25, value), 1.15);
+        float note = smoothstep(-0.02, 0.26, detail) * smoothstep(0.10, 0.55, value);
+        color += tone * around * 0.10;
+        color += tone * base * (0.80 + clamp(detail * 2.2, -0.45, 0.55));
+        color += mix(tone, u.palette[3].rgb, 0.35) * note * 0.50;
         // Older sound cools and sinks into the dark.
         color *= smoothstep(0.0, 0.22, uv.x) * mix(1.0, 0.42, age);
     } else {

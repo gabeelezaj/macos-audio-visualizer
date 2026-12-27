@@ -128,6 +128,9 @@ Some details worth knowing:
   otherwise shows up as a hard zigzag anywhere frequency is mapped across space.
 - **Sound is drawn as curves.** The 128 bands and the waveform are read through a cubic
   spline, so outlines have no corners however large the window is.
+- **Waterfall shows what stands out, not just what's loud.** In a dense mix every pitch is
+  loud, so brightness comes mostly from how far a note rises above its neighbours. Notes
+  also fade in and out over about a tenth of a second instead of starting as hard blocks.
 - **Flashing is limited.** Beats swell over a few frames instead of switching on, and are
   played down when they come in quick succession. A limiter then watches the finished
   picture and holds back sudden jumps in overall brightness, whatever caused them. Even at
