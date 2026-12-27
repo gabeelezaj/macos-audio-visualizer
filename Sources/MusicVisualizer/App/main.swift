@@ -24,7 +24,9 @@ final class VisualizerApplication: NSApplication {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let engine = VisualizerEngine()
+    /// For testing: `VISUALIZER_SETTINGS=<name>` keeps settings apart from the real ones.
+    private let engine = VisualizerEngine(
+        defaults: ProcessInfo.processInfo.environment["VISUALIZER_SETTINGS"].flatMap(UserDefaults.init(suiteName:)) ?? .standard)
     private var window: NSWindow!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -77,13 +79,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case 123: engine.cycleMode(by: -1); return true    // left arrow
         case 124: engine.cycleMode(by: 1); return true     // right arrow
         case 49: engine.cycleMode(by: 1); return true      // space
+        case 53 where engine.isFullScreen: window.toggleFullScreen(nil); return true    // escape
         default: break
         }
 
         // A dead key arrives as an empty string, so check before treating it as a character.
         guard let characters = event.charactersIgnoringModifiers?.lowercased(),
               characters.count == 1, let key = characters.first else { return false }
-        if let index = VisualMode.shortcuts.firstIndex(of: key), let mode = VisualMode(rawValue: index) {
+        if let mode = VisualMode.forShortcut(key) {
             engine.mode = mode
             return true
         }
@@ -93,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "c": engine.cyclePalette(); return true
         case "r": engine.randomize(); return true
         case "a": engine.toggleAutoCycle(); return true
+        case "s": toggleSettings(); return true
         default: return false
         }
     }
@@ -106,6 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Music Visualizer",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settings = appMenu.addItem(withTitle: "Settings", action: #selector(toggleSettings), keyEquivalent: ",")
+        settings.target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Music Visualizer",
                         action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -127,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for (title, selector, key) in [
             ("Next Color Palette", #selector(nextPalette), "c"),
             ("Shuffle", #selector(shuffle), "r"),
-            ("Auto-Cycle Visualizations", #selector(toggleAutoCycle), "a")
+            ("Switch Automatically", #selector(toggleAutoCycle), "a")
         ] {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
             item.target = self
@@ -156,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let mode = VisualMode(rawValue: sender.tag) { engine.mode = mode }
     }
 
+    @objc private func toggleSettings() { engine.showsSettings.toggle() }
     @objc private func nextPalette() { engine.cyclePalette() }
     @objc private func shuffle() { engine.randomize() }
     @objc private func toggleAutoCycle() { engine.toggleAutoCycle() }

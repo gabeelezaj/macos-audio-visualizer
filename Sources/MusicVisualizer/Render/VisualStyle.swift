@@ -1,15 +1,20 @@
 import Foundation
 import simd
 
+/// Raw values are what settings files hold, so they stay put when modes come and go.
 enum VisualMode: Int, CaseIterable, Identifiable, Codable {
-    case aurora, bars, waveform, radial, tunnel, particles, liquid, grid
-    case spectrogram, kaleidoscope, vectorscope
-    case flow, ridges
+    case aurora = 0, bars = 1, waveform = 2, grid = 7
+    case spectrogram = 8, vectorscope = 10, flow = 11, ridges = 12
 
-    /// Bare keys that pick a mode, in raw-value order: the number row, left to right.
-    static let shortcuts = Array("1234567890-=\\")
-    var shortcut: String {
-        rawValue < Self.shortcuts.count ? String(Self.shortcuts[rawValue]) : ""
+    /// Reads a saved mode. Ones that have since been removed open Flow, the closest in
+    /// spirit to most of them.
+    init(saved rawValue: Int) { self = VisualMode(rawValue: rawValue) ?? .flow }
+
+    /// The bare key that picks this mode: its place in the row, from 1.
+    var shortcut: String { String((Self.allCases.firstIndex(of: self) ?? 0) + 1) }
+
+    static func forShortcut(_ key: Character) -> VisualMode? {
+        allCases.first { $0.shortcut == String(key) }
     }
 
     var id: Int { rawValue }
@@ -19,13 +24,8 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .aurora: "Aurora"
         case .bars: "Spectrum"
         case .waveform: "Waveform"
-        case .radial: "Bloom"
-        case .tunnel: "Tunnel"
-        case .particles: "Starfield"
-        case .liquid: "Liquid"
         case .grid: "Horizon"
         case .spectrogram: "Waterfall"
-        case .kaleidoscope: "Kaleidoscope"
         case .vectorscope: "Vectorscope"
         case .flow: "Flow"
         case .ridges: "Ridges"
@@ -34,34 +34,24 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
 
     var subtitle: String {
         switch self {
-        case .aurora: "Flowing gradient clouds"
-        case .bars: "Mirrored frequency bars"
-        case .waveform: "Self-locking oscilloscope"
-        case .radial: "Radial spectrum flower"
-        case .tunnel: "Flight through a corridor"
-        case .particles: "Beat-reactive motes"
-        case .liquid: "Metaball fluid"
-        case .grid: "Synthwave horizon"
-        case .spectrogram: "Scrolling frequency history"
-        case .kaleidoscope: "Mirrored symmetry"
-        case .vectorscope: "Stereo field, drawn by the music"
-        case .flow: "A hundred thousand drifting motes"
+        case .aurora: "Curtains of northern light"
+        case .bars: "Frequency bars, low notes to high"
+        case .waveform: "The shape of the sound itself"
+        case .grid: "Driving into a sunset"
+        case .spectrogram: "Everything you just heard, sliding past"
+        case .vectorscope: "Left against right, drawn by the music"
+        case .flow: "A hundred thousand drifting sparks"
         case .ridges: "The last few seconds as mountains"
         }
     }
 
     var symbol: String {
         switch self {
-        case .aurora: "aqi.medium"
+        case .aurora: "sparkles"
         case .bars: "chart.bar.fill"
         case .waveform: "waveform"
-        case .radial: "circle.hexagongrid.fill"
-        case .tunnel: "circle.circle"
-        case .particles: "sparkles"
-        case .liquid: "drop.fill"
-        case .grid: "grid"
+        case .grid: "sun.horizon.fill"
         case .spectrogram: "square.grid.3x3.fill"
-        case .kaleidoscope: "snowflake"
         case .vectorscope: "circle.dotted"
         case .flow: "wind"
         case .ridges: "mountain.2.fill"
@@ -73,46 +63,45 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .aurora: "aurora_fragment"
         case .bars: "bars_fragment"
         case .waveform: "waveform_fragment"
-        case .radial: "radial_fragment"
-        case .tunnel: "tunnel_fragment"
-        case .particles: "particles_fragment"
-        case .liquid: "liquid_fragment"
         case .grid: "grid_fragment"
         case .spectrogram: "spectrogram_fragment"
-        case .kaleidoscope: "kaleidoscope_fragment"
         case .vectorscope: "vectorscope_fragment"
         case .flow: "flow_fragment"
         case .ridges: "ridges_fragment"
         }
     }
 
-    /// How much motion blur suits this mode by default, 0...1.
-    var defaultTrail: Float {
+    /// How much motion blur suits this mode, 0...1.
+    private var naturalTrail: Float {
         switch self {
         case .aurora: 0.15
-        case .bars: 0.10
-        case .waveform: 0.55
-        case .radial: 0.45
-        case .tunnel: 0.35
-        case .particles: 0.65
-        case .liquid: 0.20
-        case .grid: 0.30
-        case .spectrogram: 0.0
-        case .kaleidoscope: 0.35
-        case .vectorscope: 0.72
+        case .bars: 0.06
+        case .waveform: 0.35
+        case .grid: 0.10
+        case .spectrogram: 0
+        case .vectorscope: 0.62
         case .flow: 0.80
-        case .ridges: 0.0
+        case .ridges: 0
         }
+    }
+
+    /// Trail length at a given softness. Half way is the mode's own; crisp has none.
+    /// Modes that already draw their history stay sharp, or they'd smear it.
+    func trail(softness: Float) -> Float {
+        guard naturalTrail > 0 else { return 0 }
+        return softness <= 0.5
+            ? naturalTrail * softness * 2
+            : naturalTrail + (0.94 - naturalTrail) * (softness - 0.5) * 1.6
     }
 
     /// Extra geometry drawn on top of the fullscreen pass.
     ///
-    /// The vectorscope plots left against right as a dense cloud of points, and Flow
-    /// draws a particle simulation. As point primitives each is one vertex per point;
-    /// in a fragment shader it would be hundreds of lookups per pixel.
+    /// The vectorscope draws a line through every audio sample, and Flow a particle
+    /// simulation. As geometry each costs a few vertices apiece; in a fragment shader
+    /// it would be hundreds of lookups per pixel.
     var overlay: Overlay {
         switch self {
-        case .vectorscope: .stereoPoints
+        case .vectorscope: .stereoTrace
         case .flow: .particles
         default: .none
         }
@@ -120,7 +109,7 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
 
     enum Overlay {
         case none
-        case stereoPoints
+        case stereoTrace
         case particles
     }
 }

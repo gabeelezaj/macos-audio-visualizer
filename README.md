@@ -21,40 +21,45 @@ something.
 
 ## Visualizations
 
-Press `1`–`9`, `0`, `-`, `=`, `\`, or click the chips along the bottom. Switching dissolves
-between modes rather than cutting.
+Press `1`–`8` or click the buttons along the bottom. Switching dissolves between modes
+rather than cutting.
 
 | | Mode | What it does |
 |---|---|---|
-| 1 | **Aurora** | Luminous ribbons over a drifting nebula. Each rides its own slice of the spectrum, and the stereo image tilts them. |
-| 2 | **Spectrum** | Mirrored frequency bars — left channel above the centre line, right below. |
-| 3 | **Waveform** | Oscilloscope that locks each frame onto the last, so the trace holds still. Chromatic fringing. |
-| 4 | **Bloom** | Radial spectrum flower with rays and beat shockwaves. |
-| 5 | **Tunnel** | Flight through a corridor; bass drives the speed. |
-| 6 | **Starfield** | Layered motes, each lit by its own frequency band. |
-| 7 | **Liquid** | Metaballs whose radii track the bands. |
-| 8 | **Horizon** | Synthwave ground plane under a spectrum-sliced sun. |
-| 9 | **Waterfall** | Scrolling spectrogram — frequency up, time flowing right to left. |
-| 0 | **Kaleidoscope** | Six-fold mirrored shards of a tumbling noise field. |
-| - | **Vectorscope** | Left plotted against right, as a hardware scope draws it. Mono collapses to a vertical line; a wide mix opens out. |
-| = | **Flow** | 120,000 particles simulated on the GPU, streaming through a fluid-like current. Each is driven by its own frequency band. |
-| \ | **Ridges** | The last few seconds as a mountain range: every ridge is one instant's spectrum, carried back into the distance. |
+| 1 | **Aurora** | Curtains of northern light. Each has its own slice of the spectrum spread along it, so a note lights its own part of the sky. |
+| 2 | **Spectrum** | Frequency bars, low notes to high — left channel above the line, right below. |
+| 3 | **Waveform** | The sound itself, as one glowing string per channel. Mono fuses them; stereo pulls them apart. |
+| 4 | **Horizon** | Driving into a sunset. Sound leaves the horizon as light and rushes under you; the mountains swell with the music. |
+| 5 | **Waterfall** | Scrolling history of every frequency, lit like a relief map, with the live spectrum at its edge. |
+| 6 | **Vectorscope** | Left plotted against right, inside a ring showing the spectrum. Mono is a vertical line; a wide mix opens out. |
+| 7 | **Flow** | 120,000 sparks simulated on the GPU, streaming through a fluid-like current. Each is driven by its own frequency band. |
+| 8 | **Ridges** | The last few seconds as a mountain range: every ridge is one instant's spectrum, carried back into the distance. |
 
 Six color palettes, plus one taken from the current **album cover** (Music or Spotify).
-The tuning button opens sliders for sensitivity, smoothing, trail length, glow and color
-drift. Every setting carries a small `?` — hover it for what the control does and when
-you'd want to move it.
+
+## Settings
+
+| | |
+|---|---|
+| **Motion** | Calm to Punchy: how far the picture jumps with the music, and how fast it settles. |
+| **Look** | Crisp to Dreamy: how much glow and how long light trails. Each mode scales this to suit itself. |
+| **Shift colors** | Lets the colors slide slowly within the chosen palette. |
+| **Show song titles** | Title and artist when a song starts. |
+| **More** | Picture quality, HDR highlights, whether to keep moving in silence, and reset. |
+
+Each has a small `?` to hover for an explanation.
 
 ## Keyboard
 
 | Key | Action |
 |---|---|
-| `1`–`9`, `0`, `-`, `=`, `\` | Pick a visualization |
+| `1`–`8` | Pick a visualization |
 | `←` `→` / `Space` | Previous / next visualization |
 | `C` | Next color palette |
 | `R` | Shuffle mode + palette |
-| `A` | Toggle auto-cycle |
-| `F` or `⌃⌘F` | Full screen |
+| `A` | Toggle auto-switch |
+| `S` or `⌘,` | Show or hide settings |
+| `F`, `⌃⌘F` or double-click | Full screen (`Esc` leaves it) |
 | `⌘Q` | Quit |
 
 Controls fade out after a few seconds of no mouse movement, and the cursor hides
@@ -62,7 +67,7 @@ with them.
 
 ## Other things it does
 
-- **Auto-cycle.** Pick an interval, or "each new song", and it drifts to a different
+- **Auto-switch.** Pick an interval, or "each new song", and it drifts to a different
   visualization on its own. Switches wait for a beat, and the palette changes every third.
 - **Song titles.** Title and artist appear briefly when a song starts in Music or Spotify.
   Both apps broadcast this, so it needs no permission.
@@ -77,11 +82,10 @@ with them.
   and a single app, so you can visualize Music while a video call runs on the same Mac.
   Browser helper processes are grouped under the browser they belong to.
 - **Stays awake.** In full screen with music playing, the display won't dim or sleep.
-- **Idle drift.** With nothing playing the scene keeps breathing gently instead of
+- **Never frozen.** With nothing playing the scene keeps breathing gently instead of
   freezing, which otherwise looks like a crash.
-- **Render scale.** `Auto` measures GPU time and lowers the resolution only when a mode
-  can't keep up with the display; `Full`/`Balanced`/`Performance` fix it. The tuning row
-  shows the frame rate and the resolution in use.
+- **Picture quality.** `Auto` measures GPU time and lowers the resolution only when a mode
+  can't keep up with the display; `Full`/`Balanced`/`Performance` fix it.
 
 ## How it works
 
@@ -96,7 +100,7 @@ Core Audio process tap ─→ private aggregate device ─→ IO proc (real-time
                                                           │
               spectrum / waveform / spectrogram textures, uniforms
                                                           │
-      Metal: fragment shader per mode (plus points for the vectorscope, and a compute
+      Metal: fragment shader per mode (plus lines for the vectorscope, and a compute
       simulation for Flow) → crossfade → feedback trails → glow → hue-preserving tone
       map → extended-linear
       framebuffer (XDR headroom on capable displays)
@@ -141,11 +145,14 @@ permissions. Output is flushed line by line, so it stays useful if something han
 Two more modes work without opening a window or touching your settings:
 
 - `--render <directory>` feeds synthetic music through every visualization, writes a PNG
-  of each with its GPU time at 4K, and checks settings persistence, cover-color extraction
-  and the auto-quality logic. It exits non-zero if a check fails.
+  of each with its GPU time at 4K, and checks settings (including upgrades from older
+  versions), cover-color extraction and the auto-quality logic. It exits non-zero if a check fails.
 - `--snapshot <directory>` renders the controls and every help explanation to PNGs. It
   uses an offscreen window because SwiftUI's `ImageRenderer` draws sliders, pickers and
   `.ultraThinMaterial` as placeholder artwork, which is most of this interface.
+
+Two environment variables help when testing: `VISUALIZER_STATS=1` prints the frame rate
+and resolution, and `VISUALIZER_SETTINGS=<name>` keeps settings separate from your own.
 
 Three things that look like bugs but aren't:
 

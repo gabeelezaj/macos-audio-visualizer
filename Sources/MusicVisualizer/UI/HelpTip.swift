@@ -111,49 +111,31 @@ struct HelpBubble: View {
 /// The wording shown by every help marker, kept together so the explanations can be
 /// read as a set and stay consistent with each other.
 enum HelpText {
-    static let sensitivity = """
-        How hard the visuals react. Loudness is already normalized automatically, so \
-        reach for this only if a quiet track still looks flat — or pull it down if \
-        everything sits pinned at maximum.
+    static let motion = """
+        How the picture moves with the music. Calm drifts and settles slowly; Punchy \
+        jumps higher and snaps back on every hit.
         """
-    static let smoothing = """
-        How quickly shapes settle after the music moves them. Low is twitchy and \
-        precise; high is slow and glassy. This changes response time, not how much \
-        detail is shown.
+    static let look = """
+        How light behaves. Crisp has clean edges on black; Dreamy adds glow and lets \
+        light trail behind anything that moves.
         """
-    static let trails = """
-        How long each frame lingers before fading. 0 is crisp, high leaves \
-        comet-like streaks. Every visualization has its own setting: yours is \
-        remembered, and ones you haven't touched use what suits them.
+    static let shiftColors = """
+        Lets the colors slide slowly back and forth within the palette you picked. \
+        Off keeps them where they are.
         """
-    static let colorDrift = """
-        How fast the palette rotates through its colors over time, with a small \
-        extra nudge on each beat. 0 holds the colors fixed.
-        """
-    static let quality = """
-        Draws below the display's real resolution and scales up, trading sharpness \
-        for frame rate. Auto measures how hard the graphics chip is working and only \
-        softens the picture when it can't keep up. The number beside the frame rate \
-        is the resolution in use.
-        """
-    static let hdr = """
-        Lets the brightest highlights go past normal white on displays with room to \
-        spare, so lights look lit. The rest of the picture keeps its brightness. No \
-        effect on standard displays.
-        """
-    static let idleDrift = """
-        With nothing playing, keeps the scene slowly moving instead of freezing on \
-        black — a still visualizer reads as a crash. It never mimics real audio: the \
-        motion stays far below what actual sound produces.
+    static let more = """
+        Rarely needed. Picture quality: Auto stays sharp and only softens if your Mac \
+        can't keep up. HDR makes the brightest spots brighter on screens that support \
+        it. Keep moving lets the picture drift gently in silence.
         """
     static let source = """
         Which audio to draw. "All system audio" follows everything your Mac plays; \
         picking a single app follows only that one, so you can visualize music while \
         a call runs on the same machine.
         """
-    static let autoCycle = """
-        Drifts to a different visualization on a timer, landing on a beat, and changes \
-        the palette every third switch. "Each new song" follows Music and Spotify.
+    static let autoSwitch = """
+        Changes the visualization on its own, right on a beat, and the colors every \
+        third time. "With each new song" follows Music and Spotify.
         """
     static let tempo = """
         Detected tempo, in beats per minute. It appears once the music has repeated \
@@ -163,10 +145,6 @@ enum HelpText {
     static let stereoWidth = """
         How wide the stereo image is. The dots sit together for mono and spread \
         apart as the left and right channels diverge.
-        """
-    static let glow = """
-        How much light spills from bright areas into the dark around them. 0 turns \
-        it off for hard edges; high is hazy and neon.
         """
     static let songTitles = """
         Shows the title and artist for a few seconds when a song starts in Music or \

@@ -12,8 +12,6 @@ final class LiveReadings: ObservableObject {
     @Published fileprivate(set) var level: Float = 0
     @Published fileprivate(set) var stereoWidth: Float = 0
     @Published fileprivate(set) var bpm: Float = 0
-    @Published fileprivate(set) var framesPerSecond: Double = 0
-    @Published fileprivate(set) var renderScale: Float = 1
 }
 
 /// Owns the capture chain and every user-facing setting.
@@ -56,9 +54,7 @@ final class VisualizerEngine: ObservableObject {
         didSet {
             guard mode != oldValue else { return }
             renderer?.mode = mode
-            isApplyingModeDefaults = true
-            trail = trailByMode[mode] ?? mode.defaultTrail
-            isApplyingModeDefaults = false
+            applyLook()
             save()
         }
     }
@@ -73,27 +69,17 @@ final class VisualizerEngine: ObservableObject {
         }
     }
     @Published private(set) var albumPalette: Palette?
-    @Published var sensitivity: Float = 1.0 {
-        didSet { analyzer.sensitivity = sensitivity; renderer?.sensitivity = sensitivity; save() }
-    }
-    @Published var smoothing: Float = 0.5 { didSet { analyzer.smoothing = smoothing; save() } }
-    @Published var trail: Float = VisualMode.aurora.defaultTrail {
-        didSet {
-            renderer?.trail = trail
-            guard !isApplyingModeDefaults else { return }
-            trailByMode[mode] = trail
-            save()
-        }
-    }
-    @Published var glow: Float = 0.5 { didSet { renderer?.glow = glow; save() } }
-    @Published var colorDrift: Float = 0.35 { didSet { renderer?.colorDrift = colorDrift; save() } }
+    /// 0 is calm, 1 is punchy.
+    @Published var motion: Float = 0.5 { didSet { applyMotion(); save() } }
+    /// 0 is crisp, 1 is dreamy.
+    @Published var softness: Float = 0.5 { didSet { applyLook(); save() } }
+    @Published var shiftsColors = true { didSet { renderer?.colorDrift = shiftsColors ? 1 : 0; save() } }
     @Published var edrEnabled = true { didSet { renderer?.edrEnabled = edrEnabled; save() } }
     @Published var quality: RenderQuality = .automatic { didSet { renderer?.quality = quality; save() } }
     @Published var idleAnimation = true { didSet { analyzer.idleAnimation = idleAnimation; save() } }
     @Published var showsTrackTitles = true { didSet { save() } }
-    /// Whether the tuning row is expanded. Persisted — someone who opens it once is
-    /// usually still tuning next launch.
-    @Published var showsTuning = false { didSet { save() } }
+    /// Whether the settings row is open. Remembered between launches.
+    @Published var showsSettings = false { didSet { save() } }
     /// Seconds between automatic mode changes; 0 is off, see also `cycleOnTrackChange`.
     @Published var autoCycleInterval: Double = 0 {
         didSet { restartAutoCycle(); save() }
@@ -116,6 +102,7 @@ final class VisualizerEngine: ObservableObject {
     private var captureRequest = 0
     private var pendingRestart: DispatchWorkItem?
     private var appRefreshTimer: Timer?
+    private var isRefreshingApps = false
     private var meterTimer: Timer?
     private var autoCycleTimer: Timer?
     private var announcementTimer: Timer?
@@ -129,9 +116,6 @@ final class VisualizerEngine: ObservableObject {
     private var lastFrame = AudioFrame.empty(bands: SpectrumAnalyzer.bandCount,
                                              waveform: SpectrumAnalyzer.waveformCount)
 
-    /// Trail lengths the user has chosen, by mode; others use the mode's own default.
-    private var trailByMode: [VisualMode: Float] = [:]
-    private var isApplyingModeDefaults = false
     private var isLoading = false
     /// Nil for tools and tests, which must not touch the user's settings.
     private let defaults: UserDefaults?
@@ -139,8 +123,7 @@ final class VisualizerEngine: ObservableObject {
     init(defaults: UserDefaults? = .standard) {
         self.defaults = defaults
         load()
-        analyzer.sensitivity = sensitivity
-        analyzer.smoothing = smoothing
+        applyMotion()
         analyzer.idleAnimation = idleAnimation
 
         tap.onDefaultDeviceChange = { [weak self] in
@@ -162,22 +145,13 @@ final class VisualizerEngine: ObservableObject {
         renderer.mode = mode
         renderer.finishTransition()        // open on the saved mode, not a dissolve into it
         renderer.palette = palette
-        renderer.sensitivity = sensitivity
-        renderer.trail = trail
-        renderer.glow = glow
-        renderer.colorDrift = colorDrift
+        applyLook()
+        renderer.colorDrift = shiftsColors ? 1 : 0
         renderer.edrEnabled = edrEnabled
         renderer.quality = quality
         renderer.frameProvider = { [weak self] deltaTime in
             self?.nextFrame(deltaTime: deltaTime)
                 ?? .empty(bands: SpectrumAnalyzer.bandCount, waveform: SpectrumAnalyzer.waveformCount)
-        }
-        renderer.onFrameRate = { [weak self] rate, scale in
-            MainActor.assumeIsolated {
-                guard let self, self.controlsVisible, self.showsTuning else { return }
-                self.readings.framesPerSecond = rate
-                self.readings.renderScale = scale
-            }
         }
         renderer.warmUp()
     }
@@ -312,15 +286,32 @@ final class VisualizerEngine: ObservableObject {
         suspectsMissingPermission = false
     }
 
+    /// Asking Core Audio about every process takes longer than a frame lasts, so it
+    /// happens in the background.
     private func refreshApps() {
-        let apps = AudioProcessLister.appsPlayingAudio()
+        guard !isRefreshingApps else { return }
+        isRefreshingApps = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let apps = AudioProcessLister.appsPlayingAudio()
+            let processes = Set(AudioObjectID.allAudioProcesses())
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.isRefreshingApps = false
+                    self?.appsChanged(to: apps, allProcesses: processes)
+                }
+            }
+        }
+    }
+
+    private func appsChanged(to apps: [AudioApp], allProcesses: Set<AudioObjectID>) {
+        guard status != .idle else { return }       // stopped while the answer was on its way
         if apps != availableApps { availableApps = apps }
 
         guard case .app(let id) = source else { return }
         if let app = apps.first(where: { $0.id == id }) {
             // Browsers start a new helper per tab; follow it, or the picture goes still.
             if !Set(app.objects).isSubset(of: followedObjects) { start() }
-        } else if Set(AudioObjectID.allAudioProcesses()).isDisjoint(with: followedObjects) {
+        } else if allProcesses.isDisjoint(with: followedObjects) {
             // Merely paused apps stay selected. This one has quit.
             source = .entireSystem
         }
@@ -373,6 +364,31 @@ final class VisualizerEngine: ObservableObject {
         choosePalette((paletteIndex + delta + Palette.all.count) % Palette.all.count)
     }
 
+    // MARK: - Look and feel
+
+    /// One slider moves two things that only make sense together: how far the picture
+    /// jumps, and how quickly it settles.
+    private func applyMotion() {
+        analyzer.sensitivity = exp2((motion - 0.5) * 1.5)          // 0.6x ... 1.7x
+        analyzer.smoothing = 0.5 - (motion - 0.5) * 0.9            // 0.95 ... 0.05
+    }
+
+    /// Likewise glow and trails, the two ways light lingers.
+    private func applyLook() {
+        renderer?.glow = softness
+        renderer?.trail = mode.trail(softness: softness)
+    }
+
+    func resetSettings() {
+        motion = 0.5
+        softness = 0.5
+        shiftsColors = true
+        showsTrackTitles = true
+        edrEnabled = true
+        idleAnimation = true
+        quality = .automatic
+    }
+
     // MARK: - Navigation helpers
 
     func cycleMode(by delta: Int) {
@@ -417,18 +433,15 @@ final class VisualizerEngine: ObservableObject {
         defaults.set(mode.rawValue, forKey: "mode")
         defaults.set(paletteIndex, forKey: "palette")
         defaults.set(usesAlbumColors, forKey: "albumColors")
-        defaults.set(sensitivity, forKey: "sensitivity")
-        defaults.set(smoothing, forKey: "smoothing")
-        defaults.set(Dictionary(uniqueKeysWithValues: trailByMode.map { ("\($0.key.rawValue)", Double($0.value)) }),
-                     forKey: "trails")
-        defaults.set(glow, forKey: "glow")
-        defaults.set(colorDrift, forKey: "colorDrift")
+        defaults.set(motion, forKey: "motion")
+        defaults.set(softness, forKey: "softness")
+        defaults.set(shiftsColors, forKey: "shiftColors")
         defaults.set(edrEnabled, forKey: "edr")
         defaults.set(quality.rawValue, forKey: "quality")
         defaults.set(idleAnimation, forKey: "idleAnimation")
         defaults.set(showsTrackTitles, forKey: "trackTitles")
         defaults.set(autoCycleInterval, forKey: "autoCycle")
-        defaults.set(showsTuning, forKey: "showsTuning")
+        defaults.set(showsSettings, forKey: "showsTuning")
     }
 
     private func load() {
@@ -442,26 +455,20 @@ final class VisualizerEngine: ObservableObject {
         }
         func bool(_ key: String, _ fallback: Bool) -> Bool { defaults.object(forKey: key) as? Bool ?? fallback }
 
-        for (key, value) in defaults.dictionary(forKey: "trails") ?? [:] {
-            guard let raw = Int(key), let mode = VisualMode(rawValue: raw),
-                  let trail = (value as? NSNumber)?.floatValue else { continue }
-            trailByMode[mode] = min(1, max(0, trail))
-        }
-        mode = VisualMode(rawValue: defaults.integer(forKey: "mode")) ?? .aurora
-        isApplyingModeDefaults = true
-        trail = trailByMode[mode] ?? mode.defaultTrail
-        isApplyingModeDefaults = false
+        mode = VisualMode(saved: defaults.integer(forKey: "mode"))
         paletteIndex = min(max(0, defaults.integer(forKey: "palette")), Palette.all.count - 1)
         usesAlbumColors = bool("albumColors", false)
-        sensitivity = float("sensitivity", 1, 0.4...2.2)
-        smoothing = float("smoothing", 0.5, 0...1)
-        glow = float("glow", 0.5, 0...1)
-        colorDrift = float("colorDrift", 0.35, 0...1)
+        // Up to version 2.0 these were five separate sliders. Carry their positions over.
+        let reach = 0.5 + log2(float("sensitivity", 1, 0.4...2.2)) / 1.5
+        let speed = 0.5 + (0.5 - float("smoothing", 0.5, 0...1)) / 0.9
+        motion = float("motion", min(1, max(0, (reach + speed) / 2)), 0...1)
+        softness = float("softness", float("glow", 0.5, 0...1), 0...1)
+        shiftsColors = bool("shiftColors", float("colorDrift", 0.35, 0...1) > 0.02)
         edrEnabled = bool("edr", true)
         quality = RenderQuality(rawValue: defaults.integer(forKey: "quality")) ?? .automatic
         idleAnimation = bool("idleAnimation", true)
         showsTrackTitles = bool("trackTitles", true)
         autoCycleInterval = defaults.double(forKey: "autoCycle")
-        showsTuning = bool("showsTuning", false)
+        showsSettings = bool("showsTuning", false)
     }
 }

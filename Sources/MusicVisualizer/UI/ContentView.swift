@@ -21,6 +21,7 @@ struct ContentView: View {
             if let renderer = host.renderer {
                 MetalView(renderer: renderer)
                     .ignoresSafeArea()
+                    .onTapGesture(count: 2) { NSApp.keyWindow?.toggleFullScreen(nil) }
                     .onAppear { engine.attach(renderer: renderer) }
             } else if let error = host.error {
                 FailureView(title: "Can't start the renderer", message: error)
@@ -36,6 +37,7 @@ struct ContentView: View {
         }
         .onAppear { revealControls() }
         .onChange(of: activeHelp?.id) { revealControls() }
+        .onChange(of: engine.showsSettings) { revealControls() }
         .onChange(of: controlsVisible) { engine.controlsVisible = controlsVisible }
         .preferredColorScheme(.dark)
     }
@@ -89,6 +91,16 @@ struct ContentView: View {
     }
 }
 
+private extension View {
+    /// Nearly solid rather than frosted glass: the text stays readable over a bright
+    /// picture, and macOS doesn't have to re-blur that picture on every refresh.
+    func panelBackground(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return background(Color(white: 0.09).opacity(0.88), in: shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.10)))
+    }
+}
+
 // MARK: - Top bar
 
 private struct TopBar: View {
@@ -112,9 +124,7 @@ private struct TopBar: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(.white.opacity(0.08)))
+        .panelBackground(cornerRadius: 14)
         .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
     }
 
@@ -225,76 +235,70 @@ private struct ControlDock: View {
     @ObservedObject var engine: VisualizerEngine
 
     var body: some View {
-        VStack(spacing: 10) {
-            if engine.showsTuning {
-                tuning
-                Divider().opacity(0.2)
+        VStack(spacing: 12) {
+            if engine.showsSettings {
+                SettingsRow(engine: engine)
+                Divider().opacity(0.25)
             }
 
-            // The modes don't all fit a narrow window; let the row scroll.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(VisualMode.allCases) { mode in
-                        ModeChip(mode: mode, isSelected: engine.mode == mode) { engine.mode = mode }
-                    }
+            HStack(spacing: 6) {
+                ForEach(VisualMode.allCases) { mode in
+                    ModeChip(mode: mode, isSelected: engine.mode == mode) { engine.mode = mode }
                 }
-                .padding(.horizontal, 2)
             }
-            .frame(height: 44)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ForEach(Palette.all) { palette in
                     PaletteSwatch(palette: palette,
                                   isSelected: !engine.usesAlbumColors && engine.paletteIndex == palette.id) {
                         engine.choosePalette(palette.id)
                     }
                 }
-                HStack(spacing: 2) {
+                HStack(spacing: 3) {
                     AlbumSwatch(palette: engine.albumPalette, isSelected: engine.usesAlbumColors) {
                         engine.usesAlbumColors.toggle()
                     }
                     HelpTip(text: HelpText.albumColors)
                 }
 
-                Divider().frame(height: 24).opacity(0.25)
+                Spacer(minLength: 8)
 
-                IconButton(symbol: "dice", help: "Shuffle (R)") { engine.randomize() }
-                HStack(spacing: 2) {
-                    autoCycleMenu
-                    HelpTip(text: HelpText.autoCycle)
+                IconButton(symbol: "dice", title: "Surprise me", help: "Random visualization and colors (R)") {
+                    engine.randomize()
                 }
-                IconButton(symbol: "slider.horizontal.3", help: "Tuning", isActive: engine.showsTuning) {
-                    withAnimation(.easeInOut(duration: 0.2)) { engine.showsTuning.toggle() }
+                HStack(spacing: 3) {
+                    autoSwitchMenu
+                    HelpTip(text: HelpText.autoSwitch)
                 }
-                IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Full screen (F)") {
+                IconButton(symbol: "slider.horizontal.3", title: "Settings", help: "Show or hide settings (S)",
+                           isActive: engine.showsSettings) {
+                    withAnimation(.easeInOut(duration: 0.2)) { engine.showsSettings.toggle() }
+                }
+                IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Full screen (F, or double-click the picture)") {
                     NSApp.keyWindow?.toggleFullScreen(nil)
                 }
+            }
 
-                Spacer(minLength: 0)
-
-                if engine.artworkDenied {
-                    Button("Allow album colors in Privacy & Security ▸ Automation") {
-                        engine.openPrivacySettings("Privacy_Automation")
-                    }
-                    .buttonStyle(.link)
-                    .font(.system(size: 10))
+            if engine.artworkDenied {
+                Button("Album colors need permission: open Privacy & Security ▸ Automation") {
+                    engine.openPrivacySettings("Privacy_Automation")
                 }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(.white.opacity(0.08)))
+        .panelBackground(cornerRadius: 18)
         .shadow(color: .black.opacity(0.4), radius: 24, y: 10)
-        .frame(maxWidth: 1000)
+        .frame(maxWidth: 780)
     }
 
-    private var autoCycleMenu: some View {
+    private var autoSwitchMenu: some View {
         Menu {
-            Picker("Auto-cycle", selection: $engine.autoCycleInterval) {
+            Picker("Switch automatically", selection: $engine.autoCycleInterval) {
                 Text("Off").tag(0.0)
-                Text("Each new song").tag(VisualizerEngine.cycleOnTrackChange)
+                Text("With each new song").tag(VisualizerEngine.cycleOnTrackChange)
                 Text("Every 15 seconds").tag(15.0)
                 Text("Every 30 seconds").tag(30.0)
                 Text("Every minute").tag(60.0)
@@ -302,91 +306,96 @@ private struct ControlDock: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Image(systemName: engine.autoCycleInterval != 0 ? "shuffle.circle.fill" : "shuffle.circle")
-                .font(.system(size: 13, weight: .medium))
+            DockLabel(symbol: "shuffle", title: "Auto-switch", isActive: engine.autoCycleInterval != 0)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .frame(width: 34, height: 38)
-        .background(engine.autoCycleInterval != 0 ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .help("Auto-cycle visualizations")
+        .fixedSize()
+        .help("Change visualization on its own (A)")
     }
+}
 
-    /// One row when there is space, two when there isn't.
-    private var tuning: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 14) { sliders; extras }
-            VStack(spacing: 8) {
-                HStack(spacing: 14) { sliders }
-                HStack(spacing: 14) { extras }
+// MARK: - Settings
+
+/// Two sliders named for what you see, two switches, and a menu for the rest.
+private struct SettingsRow: View {
+    @ObservedObject var engine: VisualizerEngine
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 22) {
+            EndedSlider(title: "Motion", low: "Calm", high: "Punchy", value: $engine.motion, help: HelpText.motion)
+            EndedSlider(title: "Look", low: "Crisp", high: "Dreamy", value: $engine.softness, help: HelpText.look)
+
+            VStack(alignment: .leading, spacing: 7) {
+                option("Shift colors", $engine.shiftsColors, HelpText.shiftColors)
+                option("Show song titles", $engine.showsTrackTitles, HelpText.songTitles)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .font(.system(size: 11, weight: .medium))
+            .fixedSize()
+
+            HStack(spacing: 3) {
+                moreMenu
+                HelpTip(text: HelpText.more)
             }
         }
     }
 
-    @ViewBuilder
-    private var sliders: some View {
-        LabeledSlider(title: "Sensitivity", value: $engine.sensitivity,
-                      range: 0.4...2.2, help: HelpText.sensitivity)
-        LabeledSlider(title: "Smoothing", value: $engine.smoothing,
-                      range: 0...1, help: HelpText.smoothing)
-        LabeledSlider(title: "Trails", value: $engine.trail,
-                      range: 0...1, help: HelpText.trails)
-        LabeledSlider(title: "Glow", value: $engine.glow,
-                      range: 0...1, help: HelpText.glow)
-        LabeledSlider(title: "Color drift", value: $engine.colorDrift,
-                      range: 0...1, help: HelpText.colorDrift)
-    }
-
-    @ViewBuilder
-    private var extras: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 3) {
-                Text("Quality").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-                HelpTip(text: HelpText.quality)
-            }
-            Picker("", selection: $engine.quality) {
+    private var moreMenu: some View {
+        Menu {
+            Picker("Picture quality", selection: $engine.quality) {
                 ForEach(RenderQuality.allCases) { Text($0.title).tag($0) }
             }
-            .labelsHidden()
-            .controlSize(.mini)
-            .frame(width: 104)
+            .pickerStyle(.menu)
+            Toggle("Extra-bright highlights (HDR)", isOn: $engine.edrEnabled)
+            Toggle("Keep moving when nothing plays", isOn: $engine.idleAnimation)
+            Divider()
+            Button("Reset settings") { engine.resetSettings() }
+        } label: {
+            DockLabel(symbol: "ellipsis", title: "More")
         }
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
-            GridRow {
-                option("HDR", $engine.edrEnabled, HelpText.hdr)
-                option("Song titles", $engine.showsTrackTitles, HelpText.songTitles)
-            }
-            GridRow {
-                option("Idle drift", $engine.idleAnimation, HelpText.idleDrift)
-            }
-        }
-        .toggleStyle(.checkbox)
-        .controlSize(.mini)
-        .font(.system(size: 10, weight: .medium))
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
-        FrameRateLabel(readings: engine.readings)
     }
 
     private func option(_ title: String, _ value: Binding<Bool>, _ help: String) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 5) {
             Toggle(title, isOn: value)
             HelpTip(text: help)
         }
     }
 }
 
-private struct FrameRateLabel: View {
-    @ObservedObject var readings: LiveReadings
+/// A slider that says what each end does, so it can be used without knowing the terms.
+private struct EndedSlider: View {
+    let title: String
+    let low: String
+    let high: String
+    @Binding var value: Float
+    let help: String
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 1) {
-            Text("\(Int(readings.framesPerSecond.rounded())) fps")
-            Text("\(Int((readings.renderScale * 100).rounded()))%")
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text(title).font(.system(size: 11, weight: .semibold))
+                HelpTip(text: help)
+            }
+            Slider(value: $value, in: 0...1)
+                .controlSize(.small)
+                .accessibilityLabel("\(title), from \(low) to \(high)")
+            HStack {
+                Text(low)
+                Spacer()
+                Text(high)
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
         }
-        .font(.system(size: 10, design: .monospaced))
-        .foregroundStyle(.tertiary)
-        .frame(width: 50, alignment: .trailing)
+        .frame(minWidth: 120, maxWidth: .infinity)
     }
 }
 
@@ -455,16 +464,18 @@ private struct ModeChip: View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: mode.symbol).font(.system(size: 14, weight: .medium))
-                Text(mode.title).font(.system(size: 9, weight: .medium)).lineLimit(1)
+                Text(mode.title).font(.system(size: 10, weight: .medium)).lineLimit(1)
             }
-            .frame(width: 67, height: 40)
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .contentShape(Rectangle())
             .background(isSelected ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(.white.opacity(isSelected ? 0.35 : 0.06)))
         }
         .buttonStyle(.plain)
-        .help("\(mode.title) — \(mode.subtitle) (\(mode.shortcut))")
+        .help("\(mode.subtitle) (press \(mode.shortcut))")
     }
 }
 
@@ -488,41 +499,34 @@ private struct PaletteSwatch: View {
 
 private struct IconButton: View {
     let symbol: String
+    var title: String?
     let help: String
     var isActive = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 34, height: 38)
-                .background(isActive ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help(help)
+        Button(action: action) { DockLabel(symbol: symbol, title: title, isActive: isActive) }
+            .buttonStyle(.plain)
+            .help(help)
+            .accessibilityLabel(title ?? help)
     }
 }
 
-private struct LabeledSlider: View {
-    let title: String
-    @Binding var value: Float
-    let range: ClosedRange<Float>
-    let help: String
+private struct DockLabel: View {
+    let symbol: String
+    var title: String?
+    var isActive = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 3) {
-                Text(title)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                HelpTip(text: help)
-            }
-            Slider(value: $value, in: range)
-                .controlSize(.mini)
-                .frame(width: 96)
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+            if let title { Text(title).font(.system(size: 11, weight: .medium)).fixedSize() }
         }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(isActive ? Color.white.opacity(0.18) : Color.white.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(Rectangle())
     }
 }
 

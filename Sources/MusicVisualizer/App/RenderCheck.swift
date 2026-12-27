@@ -41,22 +41,41 @@ enum RenderCheck {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let first = VisualizerEngine(defaults: defaults)
-        first.mode = .liquid
-        first.trail = 0.77
-        first.mode = .radial
+        first.mode = .ridges
         first.paletteIndex = 4
-        first.sensitivity = 1.6
-        first.glow = 0.2
+        first.motion = 0.8
+        first.softness = 0.2
+        first.shiftsColors = false
         first.edrEnabled = false
         first.quality = .balanced
 
         let second = VisualizerEngine(defaults: defaults)
         check("settings survive a relaunch",
-              second.mode == .radial && second.paletteIndex == 4 && second.sensitivity == 1.6
-              && second.glow == 0.2 && !second.edrEnabled && second.quality == .balanced
-              && second.trail == VisualMode.radial.defaultTrail)
-        second.mode = .liquid
-        check("each mode keeps its own trail length", abs(second.trail - 0.77) < 0.001)
+              second.mode == .ridges && second.paletteIndex == 4 && second.motion == 0.8
+              && second.softness == 0.2 && !second.shiftsColors && !second.edrEnabled && second.quality == .balanced)
+        second.resetSettings()
+        check("reset restores the defaults",
+              second.motion == 0.5 && second.softness == 0.5 && second.shiftsColors && second.quality == .automatic
+              && second.mode == .ridges && second.paletteIndex == 4)
+
+        // What version 2.0 left behind, for someone who never touched a slider...
+        func upgraded(_ old: [String: Any]) -> VisualizerEngine {
+            defaults.removePersistentDomain(forName: suite)
+            for (key, value) in old { defaults.set(value, forKey: key) }
+            return VisualizerEngine(defaults: defaults)
+        }
+        let untouched = upgraded(["mode": 8, "palette": 3, "sensitivity": 1.0, "smoothing": 0.5, "glow": 0.5, "colorDrift": 0.35])
+        check("old default sliders land in the middle",
+              untouched.mode == .spectrogram && untouched.paletteIndex == 3 && abs(untouched.motion - 0.5) < 0.001
+              && untouched.softness == 0.5 && untouched.shiftsColors
+              && abs(untouched.analyzer.sensitivity - 1) < 0.001 && abs(untouched.analyzer.smoothing - 0.5) < 0.001)
+        // ... and for someone who did.
+        let tuned = upgraded(["mode": 0, "sensitivity": 1.8, "smoothing": 0.1, "glow": 0.9, "colorDrift": 0.0])
+        check("old custom sliders carry over", tuned.motion > 0.85 && tuned.softness == 0.9 && !tuned.shiftsColors)
+        check("removed visualizations open Flow",
+              [3, 4, 5, 6, 9].allSatisfy { upgraded(["mode": $0]).mode == .flow })
+        check("every visualization has its own key",
+              VisualMode.allCases.allSatisfy { VisualMode.forShortcut(Character($0.shortcut)) == $0 })
     }
 
     private static func checkArtworkPalettes() {
@@ -127,10 +146,10 @@ enum RenderCheck {
         let large = try makeTarget(device, 3840, 2160)
 
         print("\nmode            mean   peak   GPU at 4K")
-        for mode in VisualMode.allCases {
+        for (index, mode) in VisualMode.allCases.enumerated() {
             renderer.mode = mode
-            renderer.trail = mode.defaultTrail
-            renderer.palette = Palette.all[mode.rawValue % 5]
+            renderer.trail = mode.trail(softness: 0.5)
+            renderer.palette = Palette.all[[4, 1, 0, 0, 3, 1, 2, 2][index % 8]]
             renderer.finishTransition()
             let song = SyntheticSong()
             let analyzer = SpectrumAnalyzer()
@@ -141,7 +160,7 @@ enum RenderCheck {
                                                 delta: 1.0 / 60, into: texture)
             }
             for _ in 0..<540 { _ = step(small) }
-            let (mean, peak) = try write(small, to: "\(directory)/\(mode.rawValue)-\(mode.title.lowercased()).png")
+            let (mean, peak) = try write(small, to: "\(directory)/\(index + 1)-\(mode.title.lowercased()).png")
             var times = (0..<40).map { _ in step(large) }
             times.sort()
             print(mode.title.padding(toLength: 14, withPad: " ", startingAt: 0),

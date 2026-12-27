@@ -7,8 +7,8 @@
     <key>CFBundleExecutable</key>        <string>MusicVisualizer</string>
     <key>CFBundleIdentifier</key>        <string>com.gabrielelezaj.MusicVisualizer</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>2.0</string>
-    <key>CFBundleVersion</key>           <string>2</string>
+    <key>CFBundleShortVersionString</key><string>3.0</string>
+    <key>CFBundleVersion</key>           <string>3</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>LSMinimumSystemVersion</key>    <string>14.4</string>
     <key>LSApplicationCategoryType</key> <string>public.app-category.music</string>

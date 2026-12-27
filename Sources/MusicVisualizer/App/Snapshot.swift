@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
 enum Snapshot {
     static func run(directory: String) -> Never {
         let engine = VisualizerEngine(defaults: nil)      // never touch the user's settings
-        engine.showsTuning = true      // the settings row is the point of the exercise
+        engine.showsSettings = true    // the settings row is the point of the exercise
 
         write(ContentView(engine: engine), size: CGSize(width: 1320, height: 800),
               to: "\(directory)/ui-controls.png")
@@ -21,8 +21,7 @@ enum Snapshot {
               to: "\(directory)/ui-controls-small.png")
 
         // Bubbles in place, for markers near the edges where they could be cut off.
-        for (name, text) in [("source", HelpText.source), ("sensitivity", HelpText.sensitivity),
-                             ("song-titles", HelpText.songTitles)] {
+        for (name, text) in [("source", HelpText.source), ("motion", HelpText.motion), ("more", HelpText.more)] {
             HelpTip.simulatedHover = text
             write(ContentView(engine: engine), size: CGSize(width: 720, height: 460),
                   to: "\(directory)/ui-bubble-\(name).png")
@@ -35,12 +34,10 @@ enum Snapshot {
 
         // Every explanation at its real width, so the copy can be proofread in place.
         let explanations: [(String, String)] = [
-            ("Sensitivity", HelpText.sensitivity), ("Smoothing", HelpText.smoothing),
-            ("Trails", HelpText.trails), ("Glow", HelpText.glow), ("Song titles", HelpText.songTitles),
-            ("Album colors", HelpText.albumColors), ("Color drift", HelpText.colorDrift),
-            ("Quality", HelpText.quality), ("HDR", HelpText.hdr),
-            ("Idle drift", HelpText.idleDrift), ("Audio source", HelpText.source),
-            ("Auto-cycle", HelpText.autoCycle), ("Tempo", HelpText.tempo),
+            ("Motion", HelpText.motion), ("Look", HelpText.look), ("Shift colors", HelpText.shiftColors),
+            ("Song titles", HelpText.songTitles), ("More", HelpText.more),
+            ("Album colors", HelpText.albumColors), ("Auto-switch", HelpText.autoSwitch),
+            ("Audio source", HelpText.source), ("Tempo", HelpText.tempo),
             ("Stereo width", HelpText.stereoWidth)
         ]
         let sheet = VStack(alignment: .leading, spacing: 12) {
@@ -55,7 +52,7 @@ enum Snapshot {
         .frame(width: 340, alignment: .topLeading)
         .background(Color.black)
 
-        write(sheet, size: CGSize(width: 340, height: 1850),
+        write(sheet, size: CGSize(width: 340, height: 1300),
               to: "\(directory)/ui-help-text.png")
         print("wrote snapshots to \(directory)")
         exit(0)

@@ -16,7 +16,7 @@ struct Uniforms {
     var beatPhase: Float = 0
     var tempoPhase: Float = 0
     var bpm: Float = 0
-    var sensitivity: Float = 1
+    var pad0: Float = 0
     var trail: Float = 0
     var hue: Float = 0
     var edrScale: Float = 1
@@ -91,8 +91,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// doesn't depend on the display's refresh rate.
     static let spectrogramRows = 512
     static let spectrogramRate = 60.0
-    /// Oversampled against the 512-sample waveform so the vectorscope trace is solid.
-    static let stereoPointCount = 2048
+    /// Three per waveform sample, so the vectorscope trace bends smoothly. Must match the shader.
+    static let traceSegments = 1536
     static let particleCount = 120_000
     private static let framesInFlight = 3
     private static let bloomLevels = 5
@@ -110,8 +110,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let copyPipeline: MTLRenderPipelineState
     private let bloomDownPipeline: MTLRenderPipelineState
     private let bloomUpPipeline: MTLRenderPipelineState
-    private let stereoPointPipeline: MTLRenderPipelineState
-    private let particlePointPipeline: MTLRenderPipelineState
+    private let stereoTracePipeline: MTLRenderPipelineState
+    private let particleStreakPipeline: MTLRenderPipelineState
     private let particleUpdatePipeline: MTLComputePipelineState
 
     private var sceneTextures: [MTLTexture] = []      // [current, outgoing]
@@ -144,7 +144,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     // that product lurches further with every kick the longer the app has been open.
     private var elapsed = 0.0
     private var travel = 0.0
-    private var hue: Float = 0
+    /// Where the color shift is in its swing, and how much of it is applied.
+    private var shiftPhase: Float = 0
+    private var shiftAmount: Float = 0
     private var easedBeatPhase: Float = 0
     private var lastBeatPhase: Float = 0
     private var paletteStops = Palette.all[0].stops
@@ -154,10 +156,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         didSet { beginTransition(from: oldValue) }
     }
     var palette: Palette = Palette.all[0]
-    var sensitivity: Float = 1
     var trail: Float = 0.2
     var glow: Float = 0.5
-    var colorDrift: Float = 0.35
+    /// 0 keeps the palette still, 1 lets it swing.
+    var colorDrift: Float = 1
     var edrEnabled = true
     var isPaused = false
     var quality: RenderQuality = .automatic {
@@ -176,8 +178,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// Supplies the latest analysis for a given frame duration, once per displayed frame.
     var frameProvider: ((Float) -> AudioFrame)?
-    /// Reports measured frame rate and render scale back to the UI roughly twice a second.
-    var onFrameRate: ((Double, Float) -> Void)?
+    /// For measuring: `VISUALIZER_STATS=1` prints the frame rate twice a second.
+    private static let printsFrameRate = ProcessInfo.processInfo.environment["VISUALIZER_STATS"] != nil
     private var frameCounter = 0
     private var frameRateClock = CACurrentMediaTime()
 
@@ -214,9 +216,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         copyPipeline = try pipeline("copy_fragment")
         bloomDownPipeline = try pipeline("bloom_down_fragment")
         bloomUpPipeline = try pipeline("bloom_up_fragment", additive: true)
-        stereoPointPipeline = try pipeline("stereo_point_fragment",
-                                           vertex: function("stereo_point_vertex"), additive: true)
-        particlePointPipeline = try pipeline("flow_point_fragment",
+        stereoTracePipeline = try pipeline("stereo_trace_fragment",
+                                           vertex: function("stereo_trace_vertex"), additive: true)
+        particleStreakPipeline = try pipeline("flow_streak_fragment",
                                              vertex: function("flow_vertex"), additive: true)
         particleUpdatePipeline = try device.makeComputePipelineState(function: function("flow_update"))
 
@@ -494,17 +496,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         switch mode.overlay {
         case .none:
             break
-        case .stereoPoints:
-            encoder.setRenderPipelineState(stereoPointPipeline)
+        case .stereoTrace:
+            encoder.setRenderPipelineState(stereoTracePipeline)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setVertexTexture(waveTextures[frameSlot], index: 1)
-            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: Self.stereoPointCount)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Self.traceSegments)
         case .particles:
             guard let particleBuffer else { break }
-            encoder.setRenderPipelineState(particlePointPipeline)
+            encoder.setRenderPipelineState(particleStreakPipeline)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setVertexBuffer(particleBuffer, offset: 0, index: 1)
-            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: Self.particleCount)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Self.particleCount)
         }
         encoder.endEncoding()
     }
@@ -518,7 +520,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         travel += delta * Double(0.42 + audio.bass)
         // Each beat turns the scene a notch; ease into it so it reads as a push.
         easedBeatPhase += (audio.beatPhase - easedBeatPhase) * (1 - exp(-dt / 0.06))
-        hue = fract(hue + dt * 0.01 * colorDrift + max(0, audio.beatPhase - lastBeatPhase) * 0.002 * colorDrift)
+        // Swing back and forth across the vivid middle of the palette. Going all the way
+        // round would pass through its near-black and near-white ends.
+        shiftPhase = fract(shiftPhase + dt / 45 + max(0, audio.beatPhase - lastBeatPhase) * 0.004)
+        shiftAmount += (colorDrift - shiftAmount) * (1 - exp(-dt / 0.6))
         lastBeatPhase = audio.beatPhase
         let ease = 1 - exp(-dt / 0.30)
         for index in 0..<4 { paletteStops[index] += (palette.stops[index] - paletteStops[index]) * ease }
@@ -536,7 +541,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms.beatPhase = easedBeatPhase
         uniforms.tempoPhase = audio.tempoPhase
         uniforms.bpm = audio.bpm
-        uniforms.sensitivity = sensitivity
         uniforms.trail = trail
         uniforms.stereoWidth = audio.stereoWidth
         uniforms.balance = audio.balance
@@ -545,7 +549,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Sits between the last two rows, so the scroll is smooth at any frame rate.
         uniforms.spectrogramCursor = Float((Double(spectrogramRow) - 0.5 + spectrogramClock)
                                            / Double(Self.spectrogramRows))
-        uniforms.hue = hue
+        uniforms.hue = shiftAmount * (0.06 + 0.09 * sin(shiftPhase * 2 * .pi))
         uniforms.edrScale = edrEnabled ? min(3, max(1, headroom)) : 1
         uniforms.palette = (paletteStops[0], paletteStops[1], paletteStops[2], paletteStops[3])
     }
@@ -588,7 +592,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         frameCounter += 1
         let interval = now - frameRateClock
         if interval >= 0.5 {
-            onFrameRate?(Double(frameCounter) / interval, renderScale)
+            if Self.printsFrameRate {
+                print(String(format: "%.1f fps, %.0f%% resolution", Double(frameCounter) / interval, renderScale * 100))
+                fflush(stdout)
+            }
             frameCounter = 0
             frameRateClock = now
         }
