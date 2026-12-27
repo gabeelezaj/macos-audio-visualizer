@@ -1,7 +1,9 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
 import Metal
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// Renders every visualization offscreen: `MusicVisualizer --render <directory>`.
@@ -16,6 +18,7 @@ enum RenderCheck {
         do {
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
             checkSettingsSurviveRelaunch()
+            checkDragTargets()
             checkArtworkPalettes()
             checkQualityGovernor()
             try renderModes(to: directory)
@@ -76,6 +79,66 @@ enum RenderCheck {
               [3, 4, 5, 6, 9].allSatisfy { upgraded(["mode": $0]).mode == .flow })
         check("every visualization has its own key",
               VisualMode.allCases.allSatisfy { VisualMode.forShortcut(Character($0.shortcut)) == $0 })
+    }
+
+    /// The window once claimed every drag for itself, sliders included. Simulated drags
+    /// don't move even a plain `NSSlider` offscreen, so this checks who gets the click.
+    private static func checkDragTargets() {
+        let engine = VisualizerEngine(defaults: nil)
+        engine.showsSettings = true
+        final class RecordingWindow: NSWindow {
+            var fullScreenRequests = 0
+            override func toggleFullScreen(_ sender: Any?) { fullScreenRequests += 1 }
+        }
+        let window = RecordingWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let hosting = NSHostingView(rootView: ContentView(engine: engine))
+        hosting.sizingOptions = []
+        window.contentView = hosting
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderFrontRegardless()
+        for _ in 0..<8 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        defer { window.close() }
+
+        func sliders(in view: NSView) -> [NSSlider] {
+            ((view as? NSSlider).map { [$0] } ?? []) + view.subviews.flatMap(sliders)
+        }
+        /// The root view has no superview, so its coordinates are the window's.
+        func target(_ point: NSPoint) -> NSView? { hosting.superview?.hitTest(point) }
+
+        let found = sliders(in: hosting)
+        let caught = found.allSatisfy { slider in
+            let frame = slider.convert(slider.bounds, to: nil)
+            return [0.02, 0.25, 0.5, 0.75, 0.98].allSatisfy {
+                target(NSPoint(x: frame.minX + frame.width * $0, y: frame.midY)) === slider
+            }
+        }
+        check("sliders catch their own drags", found.count == 2 && caught, "\(found.count) sliders")
+        check("only the empty picture moves the window",
+              target(NSPoint(x: 500, y: 350)) is PictureView && !window.isMovableByWindowBackground)
+
+        if let doubleClick = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 500, y: 350),
+                                                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                context: nil, eventNumber: 0, clickCount: 2, pressure: 1) {
+            target(doubleClick.locationInWindow)?.mouseDown(with: doubleClick)
+        }
+        check("double-clicking the picture fills the screen", window.fullScreenRequests == 1)
+
+        // Buttons are drawn by SwiftUI, not views of their own. A click that fell through
+        // one to the picture would move the window instead of pressing it.
+        let fellThrough = stride(from: 120.0, through: 880, by: 8).flatMap { x in
+            stride(from: 30.0, through: 190, by: 8).map { NSPoint(x: x, y: $0) }
+        }.filter { target($0) is PictureView }
+        check("no click falls through the control panel", fellThrough.isEmpty,
+              fellThrough.isEmpty ? "" : "\(fellThrough.count) points, e.g. \(fellThrough[0])")
+
+        for slider in found {
+            slider.doubleValue = 0.9
+            slider.sendAction(slider.action, to: slider.target)
+        }
+        check("moving the sliders changes the settings", engine.motion > 0.85 && engine.softness > 0.85,
+              "\(engine.motion), \(engine.softness)")
     }
 
     private static func checkArtworkPalettes() {

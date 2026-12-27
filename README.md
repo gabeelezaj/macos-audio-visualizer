@@ -26,9 +26,9 @@ rather than cutting.
 
 | | Mode | What it does |
 |---|---|---|
-| 1 | **Aurora** | Curtains of northern light. Each has its own slice of the spectrum spread along it, so a note lights its own part of the sky. |
+| 1 | **Aurora** | Northern lights over dark hills, mirrored in a still lake. Each curtain has its own slice of the spectrum spread along it, so a note lights its own part of the sky. |
 | 2 | **Spectrum** | Frequency bars, low notes to high — left channel above the line, right below. |
-| 3 | **Waveform** | The sound itself, as one glowing string per channel. Mono fuses them; stereo pulls them apart. |
+| 3 | **Waveform** | The sound itself, as one glowing string per channel with a veil of finer strands behind. Mono fuses them; stereo pulls them apart. |
 | 4 | **Horizon** | Driving into a sunset. Sound leaves the horizon as light and rushes under you; the mountains swell with the music. |
 | 5 | **Waterfall** | Scrolling history of every frequency, lit like a relief map, with the live spectrum at its edge. |
 | 6 | **Vectorscope** | Left plotted against right, inside a ring showing the spectrum. Mono is a vertical line; a wide mix opens out. |
@@ -60,6 +60,7 @@ Each has a small `?` to hover for an explanation.
 | `A` | Toggle auto-switch |
 | `S` or `⌘,` | Show or hide settings |
 | `F`, `⌃⌘F` or double-click | Full screen (`Esc` leaves it) |
+| Drag the picture | Move the window |
 | `⌘Q` | Quit |
 
 Controls fade out after a few seconds of no mouse movement, and the cursor hides

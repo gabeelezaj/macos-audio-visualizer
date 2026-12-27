@@ -34,7 +34,7 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
 
     var subtitle: String {
         switch self {
-        case .aurora: "Curtains of northern light"
+        case .aurora: "Northern lights over a still lake"
         case .bars: "Frequency bars, low notes to high"
         case .waveform: "The shape of the sound itself"
         case .grid: "Driving into a sunset"
@@ -76,10 +76,10 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         switch self {
         case .aurora: 0.15
         case .bars: 0.06
-        case .waveform: 0.35
+        case .waveform: 0.22
         case .grid: 0.10
         case .spectrogram: 0
-        case .vectorscope: 0.62
+        case .vectorscope: 0.50
         case .flow: 0.80
         case .ridges: 0
         }

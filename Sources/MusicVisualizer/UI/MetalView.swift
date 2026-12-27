@@ -1,12 +1,23 @@
 import MetalKit
 import SwiftUI
 
+/// The picture itself. Dragging it moves the window; double-clicking fills the screen.
+final class PictureView: MTKView {
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.toggleFullScreen(nil)
+        } else if event.clickCount == 1 {
+            window?.performDrag(with: event)
+        }
+    }
+}
+
 /// Hosts the `MTKView` that the renderer draws into.
 struct MetalView: NSViewRepresentable {
     let renderer: Renderer
 
     func makeNSView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: renderer.device)
+        let view = PictureView(frame: .zero, device: renderer.device)
         // Half-float target + extended-linear color space lets highlights run past
         // 1.0 into XDR headroom instead of clipping to white.
         view.colorPixelFormat = .rgba16Float

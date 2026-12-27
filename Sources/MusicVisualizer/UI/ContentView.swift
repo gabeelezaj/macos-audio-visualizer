@@ -21,7 +21,6 @@ struct ContentView: View {
             if let renderer = host.renderer {
                 MetalView(renderer: renderer)
                     .ignoresSafeArea()
-                    .onTapGesture(count: 2) { NSApp.keyWindow?.toggleFullScreen(nil) }
                     .onAppear { engine.attach(renderer: renderer) }
             } else if let error = host.error {
                 FailureView(title: "Can't start the renderer", message: error)
@@ -659,7 +658,9 @@ private struct WindowAccessor: NSViewRepresentable {
             guard let window = view.window else { return }
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
-            window.isMovableByWindowBackground = true
+            // Must stay off: it lets the window claim a drag before the slider under the
+            // pointer sees it. `PictureView` moves the window from the empty picture instead.
+            window.isMovableByWindowBackground = false
             window.backgroundColor = .black
         }
         return view

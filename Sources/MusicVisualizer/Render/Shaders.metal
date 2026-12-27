@@ -152,53 +152,81 @@ static inline float starField(float2 p, float time) {
 }
 
 // ================================================================== 1. AURORA
-// Curtains of light: a sharp lower hem, with rays climbing from it into the dark.
+// Curtains of light over dark hills, doubled in a still lake.
+static inline float3 auroraSky(float2 p, constant Uniforms &u, texture2d<float> spectrum) {
+    float t = u.time * 0.05 + u.travel * 0.012;
+    float3 color = u.palette[0].rgb * mix(0.55, 0.10, saturate(p.y * 1.4 + 0.45));
+    color += float3(0.80, 0.87, 1.0) * starField(p + 7.0, u.time) * 0.55 * smoothstep(-0.10, 0.30, p.y);
+
+    const int curtainCount = 4;
+    float along = p.x / u.aspect;
+    for (int i = 0; i < curtainCount; ++i) {
+        float fi = float(i);
+        float x = p.x * (1.0 + fi * 0.12) + fi * 3.7;
+
+        // The hem folds back and forth; the rays follow the same folds.
+        float fold = valueNoise(float2(x * 1.4 + t * 1.6, fi * 9.0 + t)) - 0.5;
+        float hem = -0.13 + fi * 0.115 + fold * (0.25 + u.bass * 0.10)
+                  + 0.035 * sin(x * 3.1 - t * 4.0 + fi * 2.0) + u.balance * along * 0.10;
+        float height = p.y - hem;
+        if (height < -0.08) { continue; }       // below the hem there is only darkness
+
+        // Each curtain owns a slice of the spectrum, spread along its length, so a
+        // note lights the part of the sky that belongs to it.
+        float band = spectrumSmooth(spectrum, 0.09 + fi * 0.23 + along * 0.20, 0.022);
+        float energy = band * (0.35 + 0.65 * band);
+
+        float weave = x + fold * 0.9;
+        float broad = valueNoise(float2(weave * 7.0 + t * 2.0, fi * 5.0 + t * 1.5));
+        float fine = valueNoise(float2(weave * 46.0 - t * 3.0, fi * 3.0 + t * 3.0));
+        float rays = broad * broad * (0.55 + 1.05 * fine);
+
+        // Rays start at slightly different heights, so the hem is a fringe, not a wire.
+        height += (fine - 0.5) * 0.022;
+        float reach = 0.045 + energy * 0.20 + rays * (0.06 + energy * 0.24);
+        float light = height > 0.0 ? exp(-height / reach) : exp(height / 0.014);
+        float rim = exp(-abs(height) / 0.010) * rays * 0.7;
+
+        // Green at the foot, another color altogether at the top, like the real thing.
+        float climb = smoothstep(0.0, 1.0, height / (reach * 2.6));
+        float3 tint = mix(paletteColor(0.23 + fi * 0.03, u), paletteColor(0.50 + fi * 0.03, u), climb);
+        color += tint * (light * (0.12 + rays * 1.5) + rim) * (0.12 + energy * 1.45 + u.beat * 0.06);
+    }
+    return color;
+}
+
 fragment float4 aurora_fragment(VertexOut in [[stage_in]],
         constant Uniforms &u [[buffer(0)]],
         texture2d<float> spectrum [[texture(0)]],
         texture2d<float> wave [[texture(1)]],
         texture2d<float> history [[texture(2)]]) {
     float2 p = centred(in.uv, u);
-    float t = u.time * 0.05 + u.travel * 0.012;
+    const float shore = -0.245;
+    float pixel = 1.0 / u.resolution.y;
+    float depth = shore - p.y;
 
-    float3 color = mix(u.palette[0].rgb * 0.42, u.palette[0].rgb * 0.08, saturate(in.uv.y * 1.2));
-    color += float3(0.80, 0.87, 1.0) * starField(p + 7.0, u.time) * 0.45 * smoothstep(0.25, 0.8, in.uv.y);
-
-    const int curtainCount = 5;
-    float along = p.x / u.aspect;
-    for (int i = 0; i < curtainCount; ++i) {
-        float fi = float(i);
-        float x = p.x * (1.0 + fi * 0.10) + fi * 3.7;
-
-        // The hem folds back and forth; the rays follow the same folds.
-        float fold = valueNoise(float2(x * 1.3 + t * 1.6, fi * 9.0 + t)) - 0.5;
-        float hem = -0.34 + fi * 0.125 + fold * (0.30 + u.bass * 0.10)
-                  + 0.045 * sin(x * 3.1 - t * 4.0 + fi * 2.0) + u.balance * along * 0.10;
-        float height = p.y - hem;
-        if (height < -0.06) { continue; }       // below the hem there is only darkness
-
-        // Each curtain owns a slice of the spectrum, spread along its length, so a
-        // note lights the part of the sky that belongs to it.
-        float band = spectrumSmooth(spectrum, 0.09 + fi * 0.19 + along * 0.17, 0.022);
-        float energy = band * (0.35 + 0.65 * band);
-
-        float weave = x + fold * 0.9;
-        float broad = valueNoise(float2(weave * 9.0 + t * 2.0, fi * 5.0 + t * 1.5));
-        float fine = valueNoise(float2(weave * 42.0 - t * 3.0, fi * 3.0 + t * 3.0));
-        float rays = broad * (0.45 + 0.85 * fine);
-
-        float reach = 0.050 + energy * 0.26 + rays * (0.05 + energy * 0.16);
-        float light = height > 0.0 ? exp(-height / reach) : exp(height / 0.010);
-        // A thin bright rim where the curtain ends, as in the real thing.
-        float rim = exp(-abs(height) / 0.007) * 0.45;
-
-        float climb = saturate(height / (reach * 2.4));
-        float3 tint = mix(paletteColor(0.24 + fi * 0.055, u), paletteColor(0.46 + fi * 0.055, u), climb);
-        color += tint * (light * (0.20 + rays * 1.15) + rim * (0.3 + rays))
-               * (0.10 + energy * 1.35 + u.beat * 0.05);
+    // Below the shore, look up at the sky again through gently moving water.
+    float2 q = p;
+    if (depth > 0.0) {
+        float far = 1.0 / (depth + 0.035);
+        float swell = valueNoise(float2(p.x * 5.0 + u.time * 0.15, far * 2.6 + u.time * 0.55)) - 0.5;
+        float chop = valueNoise(float2(p.x * 26.0, far * 8.0 + u.time * 1.3)) - 0.5;
+        q.y = shore + depth * 1.35 + (swell * 0.10 + chop * 0.035) * smoothstep(0.0, 0.10, depth);
+        q.x += (swell * 0.05 + chop * 0.03) * smoothstep(0.0, 0.12, depth);
     }
 
-    color *= 1.0 - 0.45 * smoothstep(0.45, 1.05, length(p));
+    float3 color = auroraSky(q, u, spectrum);
+
+    // Hills along the far shore; measured after mirroring, so they reflect too.
+    float hills = shore + 0.010 + 0.075 * fbm(float2(q.x * 2.1 + 9.0, 3.0), 5) * smoothstep(-0.2, 0.7, abs(q.x) + 0.15);
+    float land = smoothstep(pixel, -pixel, q.y - hills);
+    color = mix(color, u.palette[0].rgb * 0.10, land);
+
+    if (depth > 0.0) {
+        color *= mix(0.62, 0.30, saturate(depth * 3.5));
+        color += paletteColor(0.25, u) * exp(-depth * 60.0) * (0.03 + u.level * 0.10);
+    }
+    color *= 1.0 - 0.40 * smoothstep(0.50, 1.10, length(p));
     return float4(color, 1.0);
 }
 
@@ -209,12 +237,19 @@ fragment float4 bars_fragment(VertexOut in [[stage_in]],
         texture2d<float> spectrum [[texture(0)]],
         texture2d<float> wave [[texture(1)]],
         texture2d<float> history [[texture(2)]]) {
-    const float barCount = 60.0;
+    const float barCount = 64.0;
     const float middle = 0.006;                 // half the dark gap along the centre line
     const float margin = 0.035;
     float2 uv = in.uv;
     float across = (uv.x - margin) / (1.0 - 2.0 * margin);
-    float3 color = u.palette[0].rgb * (0.05 + 0.10 * exp(-abs(uv.y - 0.5) * 5.0) * (0.4 + u.level));
+    float3 color = u.palette[0].rgb * 0.07;
+
+    // Colored light thrown on the wall behind the bars, following their outline.
+    float away = abs(uv.y - 0.5);
+    float2 near = spectrumStereo(spectrum, across);
+    float behind = spectrumSmooth(spectrum, across, 0.035) * 0.6 + (uv.y >= 0.5 ? near.x : near.y) * 0.4;
+    color += paletteColor(0.20 + saturate(across) * 0.42, u) * behind
+           * exp(-max(0.0, away - behind * 0.30) * 7.5) * (0.24 + u.beat * 0.10);
 
     if (across > 0.0 && across < 1.0) {
         float slot = across * barCount;
@@ -241,9 +276,12 @@ fragment float4 bars_fragment(VertexOut in [[stage_in]],
 
         float3 tint = paletteColor(0.20 + centre * 0.42, u);
         float rise = saturate(y / tall);
-        color += tint * bar * mix(0.16, 1.05, rise * rise) * (0.55 + value * 0.65);
-        color += mix(tint, float3(1.0), 0.35) * bar * smoothstep(0.045, 0.0, tall - y) * (0.25 + u.beat * 0.5) * value;
-
+        // Shaded like a glass tube: bright down the middle, darker where it turns away.
+        float side = x / halfWidth;
+        float tube = 1.0 - 0.55 * side * side + 0.35 * exp(-pow((side + 0.38) * 5.0, 2.0));
+        color *= 1.0 - bar * 0.7;
+        color += tint * bar * tube * mix(0.20, 1.10, rise * rise) * (0.55 + value * 0.65);
+        color += mix(tint, float3(1.0), 0.35) * bar * smoothstep(0.045, 0.0, tall - y) * (0.30 + u.beat * 0.6) * value;
     }
 
     color *= 1.0 - 0.25 * smoothstep(0.55, 1.1, length(centred(uv, u)));
@@ -251,7 +289,15 @@ fragment float4 bars_fragment(VertexOut in [[stage_in]],
 }
 
 // ================================================================ 3. WAVEFORM
-// Two glowing strings, one per channel. Mono music fuses them; stereo pulls them apart.
+// Two glowing strings, one per channel, with a veil of finer strands woven behind them.
+
+/// The slow part of the wave: the strands follow this, so they stay silky.
+static inline float slowWave(texture2d<float> wave, float x) {
+    const float s = 1.0 / 90.0;
+    float2 sum = waveStereo(wave, x) * 0.36 + (waveStereo(wave, x - s) + waveStereo(wave, x + s)) * 0.32;
+    return (sum.x + sum.y) * 0.5;
+}
+
 fragment float4 waveform_fragment(VertexOut in [[stage_in]],
         constant Uniforms &u [[buffer(0)]],
         texture2d<float> spectrum [[texture(0)]],
@@ -286,6 +332,22 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
     float2 here = waveStereo(wave, uv.x) * amplitude * hold;
     float3 color = u.palette[0].rgb * 0.06;
 
+    // Each strand swings a little less than the last and trails behind it, until they
+    // cross over and swing the other way.
+    const int strands = 7;
+    bool inReach = abs(p.y) < amplitude * hold * 1.05 + 0.04;
+    for (int k = 0; k < strands && inReach; ++k) {
+        float f = (float(k) + 0.5) / float(strands);
+        float swing = mix(1.05, -0.60, f) * amplitude * hold;
+        float x = uv.x + (f - 0.5) * 0.10 + 0.012 * sin(u.time * 0.5 + f * 6.0);
+        const float e = 0.004;
+        float y = slowWave(wave, x) * swing;
+        float slope = (slowWave(wave, x + e) * swing - y) / (e * u.aspect);
+        float d = abs(p.y - y) / sqrt(1.0 + slope * slope);
+        float3 tint = paletteColor(0.20 + f * 0.34, u);
+        color += tint * (exp(-d / (pixel * 1.3)) * 0.42 + exp(-d / 0.010) * 0.075) * (0.35 + u.level * 0.9);
+    }
+
     for (int channel = 0; channel < 2; ++channel) {
         float d = channel == 0 ? nearest.x : nearest.y;
         float y = channel == 0 ? here.x : here.y;
@@ -297,7 +359,7 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
         // Light hanging between the string and its resting line.
         float inside = smoothstep(0.0, 0.012, p.y * sign(y)) * smoothstep(abs(y) + pixel, abs(y) - pixel, abs(p.y));
         float climb = saturate(abs(p.y) / 0.16);
-        color += tint * inside * climb * climb * 0.34 * (0.3 + u.level);
+        color += tint * inside * climb * climb * 0.16 * (0.3 + u.level);
     }
 
     float haze = spectrumSmooth(spectrum, uv.x, 0.03);
@@ -349,17 +411,25 @@ fragment float4 grid_fragment(VertexOut in [[stage_in]],
         float3 tint = mix(sunLow, sunHigh, saturate(pulse * 0.8 + depth * 0.6));
         float fade = smoothstep(0.0, 0.07, depth);
         color = u.palette[0].rgb * (0.10 + 0.10 * depth);
-        color += tint * max(rows, columns) * (0.16 + pulse * 1.25) * fade;
-        color += tint * pulse * 0.10 * fade;
+        float lines = max(rows, columns);
+        color += tint * lines * (0.24 + pulse * 1.7) * fade;
+        // Light spills off the lines onto the ground as the sound passes over it.
+        float2 cell = abs(fract(float2(x * 1.6 + 0.5, z * 1.6 + u.travel * 1.5) + 0.5) - 0.5);
+        float spill = exp(-min(cell.x, cell.y) * 9.0) * smoothstep(0.5, 0.05, zPerPixel * 1.6);
+        color += tint * (spill * (0.03 + pulse * 0.42) + pulse * 0.10) * fade;
 
         // The sun's reflection, broken up by the ground.
         float shimmer = 0.55 + 0.45 * sin(z * 34.0 + u.travel * 6.0);
         float path = exp(-pow(abs(p.x) / (sunRadius * (0.75 + depth * 0.9)), 2.0));
-        color += sunLow * path * shimmer * exp(-depth * 7.0) * (0.22 + u.bass * 0.25);
+        color += sunLow * path * shimmer * exp(-depth * 5.5) * (0.30 + u.bass * 0.30);
     } else {
         // Sky: dark overhead, warm where it meets the ground.
         color = mix(u.palette[0].rgb * 0.75, u.palette[0].rgb * 0.12, smoothstep(0.0, 0.5, above));
-        color += sunLow * exp(-above * 9.0) * (0.10 + u.level * 0.10);
+        color += sunLow * exp(-above * 7.0) * (0.16 + u.level * 0.12);
+        // Long thin clouds, lit from below by the sun.
+        float cloud = fbm(float2(p.x * 1.6 + u.time * 0.012, above * 15.0), 4);
+        cloud = smoothstep(0.50, 0.80, cloud) * smoothstep(0.02, 0.10, above) * smoothstep(0.46, 0.14, above);
+        color += mix(sunLow, sunHigh, 0.25) * cloud * (0.16 + 0.30 * exp(-length(float2(p.x, above) - sunCentre) * 3.0));
         color += float3(0.85, 0.90, 1.0) * starField(p + 3.0, u.time) * 0.6 * smoothstep(0.12, 0.45, above);
 
         float2 fromSun = float2(p.x, above) - sunCentre;
@@ -367,9 +437,9 @@ fragment float4 grid_fragment(VertexOut in [[stage_in]],
         float radius = sunRadius + u.bass * 0.012;
         float rise = saturate((fromSun.y + radius) / (2.0 * radius));
         // Slits that widen toward the bottom.
-        float slit = fract(rise * 9.0 + u.time * 0.10);
-        float open = smoothstep(0.62, 0.0, rise) * 0.62;
-        float edge = 9.0 / (2.0 * radius) * pixel;
+        float slit = fract(rise * 11.0 + u.time * 0.10);
+        float open = smoothstep(0.72, 0.0, rise) * 0.66;
+        float edge = 11.0 / (2.0 * radius) * pixel;
         float slats = smoothstep(open - edge, open + edge, slit);
         float disc = smoothstep(radius + pixel, radius - pixel, r) * slats;
         color = mix(color, mix(sunLow, sunHigh, rise * rise) * (0.70 + u.level * 0.15), disc);
@@ -418,18 +488,20 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
         float value = HEARD(0.0, 0.0);
         float slopeTime = HEARD(0.0, 1.5) - HEARD(0.0, -1.5);
         float slopePitch = HEARD(1.0, 0.0) - HEARD(-1.0, 0.0);
+        // A wide, soft reading: the glow each note throws on the space around it.
+        float around = (HEARD(5.0, 3.0) + HEARD(-5.0, 3.0) + HEARD(5.0, -5.0) + HEARD(-5.0, -5.0)
+                      + HEARD(10.0, 0.0) + HEARD(-10.0, 0.0)) / 6.0;
         #undef HEARD
 
-        // Louder must always mean brighter, so this climbs the palette once from its
-        // dark end to its pale end instead of going through the wrapping lookup.
-        float shaped = pow(smoothstep(0.06, 1.05, value), 1.35);
-        float climb = shaped * 2.999;
-        int stop = int(climb);
-        float3 surface = mix(u.palette[stop].rgb, u.palette[stop + 1].rgb, climb - float(stop));
-        float relief = clamp(slopeTime * 1.5 + slopePitch * 2.2, -0.55, 0.9);
-        color = surface * (0.14 + shaped * 0.90) * (1.0 + relief);
-        color += u.palette[2].rgb * max(0.0, relief) * shaped * 0.35;
-        color *= smoothstep(0.0, 0.16, uv.x) * (1.0 - age * 0.35);
+        // Pitch picks the color and loudness the brightness, up to a pale hot core.
+        float3 tone = paletteColor(0.20 + uv.y * 0.36, u);
+        float shaped = pow(smoothstep(0.03, 0.95, value), 1.15);
+        float relief = clamp(slopeTime * 1.8 + slopePitch * 2.4, -0.60, 1.0);
+        color += tone * around * 0.16;
+        color += tone * shaped * 0.95 * (1.0 + relief);
+        color = mix(color, mix(tone, u.palette[3].rgb, 0.65) * 1.05, smoothstep(0.62, 1.05, value) * (0.45 + 0.35 * max(0.0, relief)));
+        // Older sound cools and sinks into the dark.
+        color *= smoothstep(0.0, 0.22, uv.x) * mix(1.0, 0.42, age);
     } else {
         // The live edge: this instant's spectrum standing on its side.
         float2 live = spectrumStereo(spectrum, uv.y);
@@ -437,12 +509,12 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
         float x = (uv.x - now) / (1.0 - now);
         float pixel = 1.0 / (u.resolution.x * (1.0 - now));
         float length = value * 0.90;
-        float3 tint = mix(u.palette[1].rgb, u.palette[2].rgb, value);
+        float3 tint = paletteColor(0.20 + uv.y * 0.36, u);
         color += tint * smoothstep(length + pixel, length - pixel, x) * (0.10 + 0.55 * saturate(x / max(length, 0.01)));
         color += mix(tint, float3(1.0), 0.3) * exp(-abs(x - length) / (pixel * 2.2)) * (0.25 + value);
     }
 
-    color += mix(u.palette[2].rgb, float3(1.0), 0.3) * exp(-abs(uv.x - now) * u.resolution.x / 1.6)
+    color += mix(paletteColor(0.20 + uv.y * 0.36, u), float3(1.0), 0.3) * exp(-abs(uv.x - now) * u.resolution.x / 1.6)
            * (0.35 + u.level * 0.5 + u.beat * 0.4);
     return float4(color, 1.0);
 }
@@ -457,7 +529,15 @@ fragment float4 vectorscope_fragment(VertexOut in [[stage_in]],
     float2 p = centred(in.uv, u);
     float r = length(p);
     float pixel = 1.0 / u.resolution.y;
-    float3 color = u.palette[0].rgb * (0.05 + 0.14 * exp(-r * 4.0));
+    float3 color = u.palette[0].rgb * 0.06;
+    // A lens inside the ring: faint light pooling at its edge, swelling with the level.
+    const float ring = 0.385;
+    float lens = smoothstep(ring, ring - 0.012, r);
+    color += paletteColor(0.26, u) * lens * (pow(r / ring, 5.0) * (0.05 + u.level * 0.13) + 0.012);
+    // And its glow on the dark outside, brightest beside the loudest notes.
+    float2 beside = spectrumStereo(spectrum, 0.02 + 0.94 * acos(clamp(-p.y / max(r, 1e-4), -1.0, 1.0)) / M_PI_F);
+    float lit = (beside.x + beside.y) * 0.5;
+    color += paletteColor(0.34, u) * (1.0 - lens) * lit * lit * exp(-(r - ring) * 7.0) * 0.20;
 
     // A soft glow fills the wedge the sound occupies; it opens as the mix widens.
     float angle = abs(atan2(p.x, abs(p.y) + 1e-4));
@@ -466,19 +546,18 @@ fragment float4 vectorscope_fragment(VertexOut in [[stage_in]],
            * exp(-r * 5.0) * (0.03 + u.level * 0.12);
 
     // Spectrum ring: bass at the bottom, treble at the top, each channel on its side.
-    const float spokes = 72.0;
+    const float spokes = 84.0;
     float turn = acos(clamp(-p.y / max(r, 1e-4), -1.0, 1.0)) / M_PI_F;      // 0 bottom ... 1 top
     float slot = turn * spokes;
     float centre = (floor(slot) + 0.5) / spokes;
     float2 lr = spectrumStereo(spectrum, 0.02 + centre * 0.94);
     float side = smoothstep(0.0, 0.10, min(centre, 1.0 - centre)) * 0.5 + 0.5;
     float value = p.x < 0.0 ? mix(lr.y, lr.x, side) : mix(lr.x, lr.y, side);
-    const float ring = 0.385;
-    float outer = ring + 0.004 + saturate(value) * 0.085;
+    float outer = ring + 0.005 + saturate(value) * 0.100;
     float gap = abs(fract(slot) - 0.5) * M_PI_F * r / spokes;               // distance off the spoke
     float spoke = smoothstep(0.0036 + pixel, 0.0036 - pixel, gap)
                 * smoothstep(ring - pixel, ring + pixel, r) * smoothstep(outer + pixel, outer - pixel, r);
-    color += paletteColor(0.24 + centre * 0.36, u) * spoke * (0.22 + value * 0.95);
+    color += paletteColor(0.24 + centre * 0.36, u) * spoke * (0.25 + value * 1.05) * mix(0.55, 1.15, saturate((r - ring) / 0.07));
     color += paletteColor(0.45, u) * exp(-abs(r - ring + 0.008) / (pixel * 1.2)) * (0.16 + u.beat * 0.35);
     return float4(color, 1.0);
 }
@@ -491,6 +570,24 @@ struct TraceOut {
     float3 color;
 };
 
+/// Where the beam is at time `t`. The wave is rounded off first: every last hiss of
+/// treble turns the figure into a knot, while the slower part draws clean loops.
+static inline float2 scopePoint(texture2d<float> wave, float t) {
+    const float s = 2.0 / 512.0;
+    float2 lr = waveStereo(wave, t) * 0.24;
+    const float weights[4] = { 0.19, 0.11, 0.055, 0.025 };
+    for (int i = 0; i < 4; ++i) {
+        float offset = s * float(i + 1);
+        lr += (waveStereo(wave, t - offset) + waveStereo(wave, t + offset)) * weights[i];
+    }
+    // Mid/side axes, as on a hardware scope: mono is a vertical line. The sideways
+    // part is exaggerated, because most mixes are close enough to mono to look thin.
+    float2 q = float2((lr.x - lr.y) * 2.4, lr.x + lr.y) * 0.70710678 * 0.46;
+    // Ease big swings back inside the ring.
+    float far = length(q);
+    return q * (0.350 * tanh(far / 0.350) / max(far, 1e-5));
+}
+
 /// One quad per pair of neighbouring samples, so the trace is a line at any speed
 /// instead of a scatter of dots.
 vertex TraceOut stereo_trace_vertex(uint vid [[vertex_id]], uint id [[instance_id]],
@@ -501,14 +598,7 @@ vertex TraceOut stereo_trace_vertex(uint vid [[vertex_id]], uint id [[instance_i
     float t = 0.0;
     for (int i = 0; i < 2; ++i) {
         t = (float(id) + float(i) + 0.5) / (count + 1.0);
-        float2 lr = waveStereo(wave, t);
-        // Mid/side axes, as on a hardware scope: mono is a vertical line. The sideways
-        // part is exaggerated, because most mixes are close enough to mono to look thin.
-        float2 q = float2((lr.x - lr.y) * 1.9, lr.x + lr.y) * 0.70710678;
-        q *= 0.40;
-        // Ease big swings back inside the ring.
-        float far = length(q);
-        ends[i] = q * (0.355 * tanh(far / 0.355) / max(far, 1e-5));
+        ends[i] = scopePoint(wave, t);
     }
     float scale = u.resolution.y;
     float2 a = ends[0] * scale, b = ends[1] * scale;
@@ -516,18 +606,18 @@ vertex TraceOut stereo_trace_vertex(uint vid [[vertex_id]], uint id [[instance_i
     float span = length(along);
     along = span > 1e-3 ? along / span : float2(1.0, 0.0);
     float2 normal = float2(-along.y, along.x);
-    float radius = max(1.3, scale * 0.0021);
+    float radius = max(1.4, scale * 0.0026);
 
     float2 corner = float2(vid & 1 ? 1.0 : -1.0, vid & 2 ? 1.0 : -1.0);
     TraceOut out;
-    out.local = float2(corner.x * (span * 0.5 + radius), corner.y * radius);
+    out.local = float2(corner.x * (span * 0.5 + 1.0), corner.y * radius);
     out.reach = span * 0.5;
     out.radius = radius;
     float2 point = (a + b) * 0.5 + along * out.local.x + normal * out.local.y;
     out.position = float4(point / (u.resolution * 0.5), 0.0, 1.0);
 
     // A beam that moves faster leaves less light behind.
-    float dwell = clamp(scale * 0.0060 / (span + scale * 0.0020), 0.12, 1.6);
+    float dwell = clamp(scale * 0.0110 / (span + scale * 0.0020), 0.30, 3.2);
     float fade = smoothstep(0.0, 0.08, t) * smoothstep(1.0, 0.96, t);
     float3 tint = paletteColor(0.24 + t * 0.30, u);
     out.color = tint * dwell * fade * (0.42 + u.level * 0.35 + u.beat * 0.25);
@@ -535,9 +625,11 @@ vertex TraceOut stereo_trace_vertex(uint vid [[vertex_id]], uint id [[instance_i
 }
 
 fragment float4 stereo_trace_fragment(TraceOut in [[stage_in]]) {
-    float2 q = float2(max(abs(in.local.x) - in.reach, 0.0), in.local.y);
-    float falloff = saturate(1.0 - length(q) / in.radius);
-    return float4(in.color * falloff, 1.0);
+    // Neighbouring segments share their ends: each fades out over the same pixel the
+    // next fades in, so joints are no brighter than the line between them.
+    float ends = saturate(in.reach + 0.5 - abs(in.local.x));
+    float falloff = saturate(1.0 - abs(in.local.y) / in.radius);
+    return float4(in.color * ends * falloff, 1.0);
 }
 
 // ==================================================================== 7. FLOW
@@ -549,8 +641,11 @@ fragment float4 flow_fragment(VertexOut in [[stage_in]],
                               texture2d<float> history [[texture(2)]]) {
     float2 p = centred(in.uv, u);
     float haze = fbm(p * 1.8 + float2(u.time * 0.02, -u.time * 0.03), 4);
-    float3 color = u.palette[0].rgb * (0.05 + 0.08 * haze);
-    color += paletteColor(0.35 + haze * 0.3, u) * haze * haze * haze * (0.05 + u.level * 0.14);
+    float deep = fbm(p * 1.1 + float2(-u.time * 0.015, 8.0) + haze * 0.8, 3);
+    float3 color = u.palette[0].rgb * (0.08 + 0.22 * haze);
+    // Two slow clouds of light, one for the low notes and one for the high.
+    color += paletteColor(0.24, u) * smoothstep(0.42, 0.85, haze) * (0.05 + u.bass * 0.22);
+    color += paletteColor(0.52, u) * smoothstep(0.42, 0.85, deep) * (0.03 + u.treble * 0.20);
     color += paletteColor(0.55, u) * exp(-length(p) * 5.0) * u.beat * 0.07;
     color *= 1.0 - 0.5 * smoothstep(0.40, 1.05, length(p));
     return float4(color, 1.0);
@@ -570,7 +665,7 @@ static inline float flowPotential(float2 p, float t) {
 }
 
 /// Where a mote sits in the field. The kernel and the vertex stage must agree.
-static inline float2 flowPoint(float2 position, float band) { return position * 2.4 + band * 1.4; }
+static inline float2 flowPoint(float2 position, float band) { return position * 1.9 + band * 1.1; }
 static inline float flowTime(constant Uniforms &u) { return u.time * 0.07 + u.travel * 0.03; }
 
 kernel void flow_update(device Particle *particles [[buffer(1)]],
@@ -609,7 +704,7 @@ kernel void flow_update(device Particle *particles [[buffer(1)]],
 
     float r = length(q.position) + 1e-3;
     float2 outward = q.position / r;
-    float2 wanted = curl * (0.035 + q.energy * 0.22 + u.bass * 0.05);
+    float2 wanted = curl * (0.045 + q.energy * 0.26 + u.bass * 0.07);
     wanted += float2(-outward.y, outward.x) * (0.012 + u.mid * 0.05) * smoothstep(0.0, 0.25, r);
     wanted += outward * u.beat * 0.34 * exp(-r * 2.6);
 
@@ -638,7 +733,9 @@ vertex FlowOut flow_vertex(uint vid [[vertex_id]], uint id [[instance_id]],
     float heat = saturate(speed * 2.6);
     float scale = u.resolution.y;
 
-    float size = scale * (0.00085 + 0.00075 * q.energy);        // radius in pixels
+    // Most motes are dust; a few float close to the viewer, large and out of focus.
+    float close = step(0.985, hash21(float2(float(id & 1023u), float(id >> 10))));
+    float size = scale * (0.00085 + 0.00085 * q.energy) * (1.0 + close * 3.2);   // radius in pixels
     float radius = max(0.9, size);
     float reach = speed * (min(u.dt, 1.0 / 30.0) + 0.012) * 0.5 * scale;
     float2 along = speed > 1e-4 ? q.velocity / speed : float2(1.0, 0.0);
@@ -654,15 +751,16 @@ vertex FlowOut flow_vertex(uint vid [[vertex_id]], uint id [[instance_id]],
 
     // Streaks can't get thinner than a pixel, so at low resolutions dim them instead.
     float coverage = min(1.0, size / radius);
-    float3 tint = mix(paletteColor(0.17 + q.band * 0.30, u), float3(1.0), heat * heat * 0.12);
+    float3 tint = mix(paletteColor(0.18 + q.band * 0.34, u), float3(1.0), heat * heat * 0.10);
     // Motes travel along contours of the potential, so lighting some contours more than
     // others draws them out into silky filaments with dark water between.
     float contour = abs(fract(flowPotential(flowPoint(q.position, q.band), flowTime(u)) * 3.0) - 0.5) * 2.0;
-    float filament = 0.035 + 1.5 * contour * contour * contour * contour;
+    float filament = 0.045 + 2.5 * pow(contour, 5.0);
+    filament = mix(filament, 0.30, close);
     // The same light spread along a longer streak is dimmer.
     float spreadOut = radius / (radius + reach * 0.45);
     out.color = tint * fade * coverage * filament * spreadOut
-              * (0.07 + q.energy * q.energy * 1.25 + heat * 0.60 + u.beat * 0.10);
+              * (0.13 + q.energy * 0.45 + q.energy * q.energy * 0.85 + heat * 0.60 + u.beat * 0.16);
     return out;
 }
 
@@ -685,8 +783,10 @@ fragment float4 ridges_fragment(VertexOut in [[stage_in]],
     float2 uv = in.uv;
     float x = (uv.x - 0.5) * 2.0;
 
-    float3 color = u.palette[0].rgb * mix(0.10, 0.34, smoothstep(0.2, 1.0, uv.y));
-    color += paletteColor(0.42, u) * exp(-abs(uv.y - 0.80) * 9.0) * exp(-x * x * 2.0)
+    // The ground is the same dark as the ridges' own flanks, so their ends melt into it.
+    float sky = smoothstep(0.72, 0.80, uv.y);
+    float3 color = u.palette[0].rgb * mix(0.07, 0.34, sky * smoothstep(0.6, 1.0, uv.y));
+    color += sky * paletteColor(0.30, u) * exp(-abs(uv.y - 0.78) * 9.0) * exp(-x * x * 2.0)
            * (0.08 + u.bass * 0.22 + u.beat * 0.12);
     color += float3(0.80, 0.87, 1.0) * starField(centred(uv, u) + 11.0, u.time) * 0.5 * smoothstep(0.74, 0.95, uv.y);
 
@@ -729,24 +829,26 @@ fragment float4 ridges_fragment(VertexOut in [[stage_in]],
         float drop = uv.y - crest;
         float distance = drop / sqrt(1.0 + slope * slope);
         // New ridges fade in at the front, old ones into the distance.
-        float presence = smoothstep(0.0, 1.0, order) * (1.0 - a * a) * smoothstep(1.0, 0.86, reach);
+        float presence = smoothstep(0.0, 1.0, order) * (1.0 - a * a) * smoothstep(1.0, 0.72, reach);
         float lift = saturate(v0 / height);
 
-        float3 tint = paletteColor(0.36 - a * 0.20 + lift * 0.14, u);
-        float width = pixel * mix(1.9, 1.1, a);
-        float line = smoothstep(width * 1.6, width * 0.4, abs(distance));
+        // Valleys take one color and peaks another, so height reads at a glance.
+        float3 tint = paletteColor(0.21 + smoothstep(0.05, 0.80, lift) * 0.24, u);
+        float width = max(1.0, u.resolution.y / 720.0 * mix(1.25, 0.8, a)) * pixel;
+        float line = smoothstep(width + pixel, max(0.0, width - pixel), abs(distance));
         // Under a steep face the slope-corrected distance stays small a long way down;
         // the plain vertical one stops the halo from streaking.
         float halo = exp(-abs(distance) / (pixel * 7.0) - abs(drop) * 45.0) * 0.22;
-        float3 ink = tint * (line * (0.50 + lift * 1.05) + halo * (0.35 + lift * 1.1)) * presence;
+        float3 ink = tint * (line * (0.42 + lift * 1.15) + halo * (0.25 + lift * 1.0)) * presence;
 
         if (distance < 0.0) {
             // Slopes catch the light near the crest and on the side facing the middle.
             float facing = 0.6 + 0.4 * saturate(-slope * 0.35);
-            float3 body = u.palette[0].rgb * 0.05
-                        + tint * lift * exp(drop * 9.0) * facing * (0.26 + u.beat * 0.10) * presence;
+            float3 body = u.palette[0].rgb * 0.07
+                        + tint * lift * exp(drop * 11.0) * facing * (0.34 + u.beat * 0.16) * presence;
             // While a new ridge fades in, let what's behind it show through.
-            float solid = smoothstep(0.0, 1.0, order);
+            // The far ends dissolve too, rather than stopping at a stepped edge.
+            float solid = smoothstep(0.0, 1.0, order) * smoothstep(1.0, 0.80, reach) * smoothstep(1.0, 0.88, a);
             color = mix(color, body, solid) + ink;
             if (solid > 0.999) { break; }
         } else {
