@@ -26,6 +26,7 @@ enum RenderCheck {
             checkDisplaySleep()
             checkAnalyzerRecovers()
             try checkTrailsSurviveResizing()
+            try checkFlashing()
             try renderModes(to: directory)
         } catch {
             print("FAILED: \(error.localizedDescription)")
@@ -294,6 +295,25 @@ enum RenderCheck {
               String(format: "%.4f and %.4f", once, often))
     }
 
+    /// The two worst offenders before the flash limiter; `--flash` measures every mode.
+    private static func checkFlashing() throws {
+        for mode in [VisualMode.waveform, .bars] {
+            let meter = try measureFlashing(mode, busy: true, headroom: 3, motion: 1)
+            check("\(mode.title) doesn't flash in busy music", meter.hazardousArea < 0.25 && meter.jump < 0.55,
+                  String(format: "%.0f%% of the picture, jumps of %.0f%%", meter.hazardousArea * 100, meter.jump * 100))
+        }
+        // Smoothing between frames that don't line up cancels the wave down to a flat line.
+        let analyzer = SpectrumAnalyzer(), ring = AudioRingBuffer(), song = SyntheticSong(busy: true)
+        var heights: [Float] = []
+        for frame in 0..<480 {
+            song.write(to: ring, frames: 800)
+            let wave = analyzer.analyze(ring: ring, deltaTime: 1 / 60).waveformLeft
+            if frame > 120 { heights.append((wave.max() ?? 0) - (wave.min() ?? 0)) }
+        }
+        let typical = heights.sorted()[heights.count / 2]
+        check("the waveform keeps its height", typical > 0.8, "\(typical) of 2")
+    }
+
     // MARK: - Pictures
 
     private static func renderModes(to directory: String) throws {
@@ -325,6 +345,53 @@ enum RenderCheck {
                   String(format: "%5.3f  %5.3f   %5.2f ms", mean, peak, times[20] * 1000))
             check("\(mode.title) draws something visible", mean > 0.01 && mean < 0.6 && peak > 0.3)
         }
+    }
+
+    /// Prints how much each visualization flashes: `--flash [number]`, one mode or all.
+    static func runFlash(mode number: Int?) -> Never {
+        do {
+            for (index, mode) in VisualMode.allCases.enumerated() where number == nil || number == index + 1 {
+                // The last row is the worst the settings allow: full Punchy, full Dreamy.
+                let cases: [(name: String, busy: Bool, headroom: Float, motion: Float, softness: Float)] = [
+                    ("steady SDR", false, 1, 0.5, 0.5), ("steady HDR", false, 3, 0.5, 0.5),
+                    ("busy   SDR", true, 1, 0.5, 0.5), ("busy   HDR", true, 3, 0.5, 0.5),
+                    ("punchy HDR", true, 3, 1, 0.5), ("+dreamy   ", true, 3, 1, 1)]
+                for (name, busy, headroom, motion, softness) in cases {
+                    let meter = try measureFlashing(mode, busy: busy, headroom: headroom, motion: motion, softness: softness)
+                    print(mode.title.padding(toLength: 12, withPad: " ", startingAt: 0), name,
+                          String(format: "jump %3.0f%%  flashes %4.1f/s  hazardous area %3.0f%%",
+                                 meter.jump * 100, meter.flashRate, meter.hazardousArea * 100))
+                }
+            }
+        } catch {
+            print("FAILED: \(error.localizedDescription)")
+            exit(1)
+        }
+        exit(0)
+    }
+
+    private static func measureFlashing(_ mode: VisualMode, busy: Bool, headroom: Float, motion: Float,
+                                        softness: Float = 0.5) throws -> FlashMeter {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw RendererError.noDevice }
+        let renderer = try Renderer(device: device, shaderSource: ShaderLoader.source(), pixelFormat: .rgba16Float)
+        renderer.quality = .full
+        renderer.colorDrift = 0
+        renderer.mode = mode
+        renderer.glow = softness
+        renderer.trail = mode.trail(softness: softness)
+        renderer.finishTransition()
+        let target = try makeTarget(device, 640, 360)
+        let engine = VisualizerEngine(defaults: nil)
+        engine.motion = motion
+        let song = SyntheticSong(busy: busy), analyzer = engine.analyzer, ring = AudioRingBuffer()
+        var meter = FlashMeter()
+        for frame in 0..<720 {
+            song.write(to: ring, frames: 800)
+            _ = renderer.renderOffscreen(analyzer.analyze(ring: ring, deltaTime: 1 / 60), delta: 1.0 / 60,
+                                         headroom: headroom, into: target)
+            if frame >= 180 { meter.add(FlashMeter.cells(of: target)) }
+        }
+        return meter
     }
 
     private static func makeTarget(_ device: MTLDevice, _ width: Int, _ height: Int) throws -> MTLTexture {
@@ -363,8 +430,11 @@ enum RenderCheck {
     }
 }
 
-/// Kick, hats, bass and a wandering stereo pad at 120 BPM.
+/// Kick, hats, bass and a wandering stereo pad at 120 BPM. The busy version is the worst
+/// case for flashing: dense snare hits over it, and a dead stop every other bar.
 private final class SyntheticSong {
+    private let busy: Bool
+    init(busy: Bool = false) { self.busy = busy }
     private var position = 0
     private var phase = [Double](repeating: 0, count: 6)
     private var noise: UInt64 = 0x9E3779B97F4A7C15
@@ -388,8 +458,17 @@ private final class SyntheticSong {
             let padA = 0.08 * oscillator(2, 330) + 0.05 * oscillator(3, 990 + 200 * sin(t))
             let padB = 0.08 * oscillator(4, 392) + 0.05 * oscillator(5, 1760 + 400 * sin(t * 0.7))
             let hat = 0.10 * white * exp(-inHat * 70)
-            left[frame] = Float(kick + bass + padA + padB * 0.3 + hat + white * 0.004)
-            right[frame] = Float(kick + bass + padB + padA * 0.3 + hat * 0.7 + white * 0.004)
+            var l = kick + bass + padA + padB * 0.3 + hat + white * 0.004
+            var r = kick + bass + padB + padA * 0.3 + hat * 0.7 + white * 0.004
+            if busy {
+                let inSnare = (beat * 3 - floor(beat * 3)) / 6
+                let snare = (0.30 * white + 0.2 * kick) * exp(-inSnare * 28)
+                let gate = beat.truncatingRemainder(dividingBy: 8) > 7 ? 0.02 : 1.0
+                l = (l + snare) * gate
+                r = (r + snare) * gate
+            }
+            left[frame] = Float(l)
+            right[frame] = Float(r)
             position += 1
         }
         ring.write(left: left, right: right, count: frames)

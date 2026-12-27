@@ -126,6 +126,13 @@ Some details worth knowing:
   quiet acoustic track fills the screen as well as a loud master does.
 - **Bands are blurred across neighbours** before they reach the GPU. FFT bin jitter
   otherwise shows up as a hard zigzag anywhere frequency is mapped across space.
+- **Sound is drawn as curves.** The 128 bands and the waveform are read through a cubic
+  spline, so outlines have no corners however large the window is.
+- **Flashing is limited.** Beats swell over a few frames instead of switching on, and are
+  played down when they come in quick succession. A limiter then watches the finished
+  picture and holds back sudden jumps in overall brightness, whatever caused them. Even at
+  full Punchy with HDR, in a deliberately harsh test, less than a quarter of the picture
+  flashes more than three times a second, the limit used in accessibility guidance.
 - **HDR lifts only highlights.** Midtones stay where they are, so turning it on makes
   lights brighter rather than the whole screen.
 - **Tone mapping preserves hue.** Per-channel ACES pulls every bright pixel toward
@@ -144,12 +151,13 @@ Starts the tap headless, samples for ten seconds and reports the device route,
 callback count, levels, stereo width, beat count and tempo. Useful for confirming
 permissions. Output is flushed line by line, so it stays useful if something hangs.
 
-Two more modes work without opening a window or touching your settings:
+Three more modes work without opening a window or touching your settings:
 
 - `--render <directory>` feeds synthetic music through every visualization, writes a PNG
   of each with its GPU time at 4K, and checks settings (including upgrades from older
   versions), cover-color extraction, the auto-quality logic, single-app capture, display sleep,
   and recovery from stalled or invalid audio. It exits non-zero if a check fails.
+- `--flash [1-8]` measures how much each visualization flashes, for calm and busy music.
 - `--snapshot <directory>` renders the controls and every help explanation to PNGs. It
   uses an offscreen window because SwiftUI's `ImageRenderer` draws sliders, pickers and
   `.ultraThinMaterial` as placeholder artwork, which is most of this interface.

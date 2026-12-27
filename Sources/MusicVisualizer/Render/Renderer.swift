@@ -110,6 +110,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let copyPipeline: MTLRenderPipelineState
     private let bloomDownPipeline: MTLRenderPipelineState
     private let bloomUpPipeline: MTLRenderPipelineState
+    private let limiterPipeline: MTLRenderPipelineState
     private let stereoTracePipeline: MTLRenderPipelineState
     private let particleStreakPipeline: MTLRenderPipelineState
     private let particleUpdatePipeline: MTLComputePipelineState
@@ -117,6 +118,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var sceneTextures: [MTLTexture] = []      // [current, outgoing]
     private var historyTextures: [MTLTexture] = []
     private var bloomTextures: [MTLTexture] = []
+    /// One pixel each, read and written alternately: the flash limiter's memory.
+    private let limiterTextures: [MTLTexture]
+    private var limiterIndex = 0
+    private var limiterIsBlank = true
     private var historyIndex = 0
     /// Trails from before a resize, waiting to be copied into the new targets.
     private var carriedHistory: MTLTexture?
@@ -131,7 +136,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let waveTextures: [MTLTexture]
     private let inFlight = DispatchSemaphore(value: Renderer.framesInFlight)
     private var frameSlot = 0
-    private var interleaved = [Float](repeating: 0, count: SpectrumAnalyzer.waveformCount * 2)
+    private var curve = CurveRow()
 
     private let spectrogramTexture: MTLTexture
     private var spectrogramRow = 0
@@ -153,6 +158,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var lastBeatPhase: Float = 0
     private var paletteStops = Palette.all[0].stops
     private var easedTrail: Float = 0
+    private var beatLight = BeatLight()
 
     // MARK: - Settings (written from the UI thread)
     var mode: VisualMode = .aurora {
@@ -219,6 +225,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         copyPipeline = try pipeline("copy_fragment")
         bloomDownPipeline = try pipeline("bloom_down_fragment")
         bloomUpPipeline = try pipeline("bloom_up_fragment", additive: true)
+        limiterPipeline = try pipeline("limiter_fragment")
         stereoTracePipeline = try pipeline("stereo_trace_fragment",
                                            vertex: function("stereo_trace_vertex"), additive: true)
         particleStreakPipeline = try pipeline("flow_streak_fragment",
@@ -234,9 +241,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             guard let texture = device.makeTexture(descriptor: descriptor) else { throw RendererError.noDevice }
             return texture
         }
-        spectrumTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.bandCount, 1) }
-        waveTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.waveformCount, 1) }
-        spectrogramTexture = try dataTexture(SpectrumAnalyzer.bandCount, Self.spectrogramRows)
+        spectrumTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.bandCount * CurveRow.detail, 1) }
+        waveTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.waveformCount * CurveRow.detail, 1) }
+        limiterTextures = try (0..<2).map { _ in
+            guard let texture = Self.makeTarget(device, 1, 1) else { throw RendererError.noDevice }
+            return texture
+        }
+        spectrogramTexture = try dataTexture(SpectrumAnalyzer.bandCount * CurveRow.detail, Self.spectrogramRows)
 
         super.init()
 
@@ -323,18 +334,20 @@ final class Renderer: NSObject, MTKViewDelegate {
             carriedHistory = historyTextures[historyIndex]
         }
 
-        func target(_ width: Int, _ height: Int) -> MTLTexture? {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float, width: max(1, width), height: max(1, height), mipmapped: false)
-            descriptor.usage = [.renderTarget, .shaderRead]
-            descriptor.storageMode = .private
-            return device.makeTexture(descriptor: descriptor)
-        }
+        func target(_ width: Int, _ height: Int) -> MTLTexture? { Self.makeTarget(device, width, height) }
         sceneTextures = (0..<2).compactMap { _ in target(width, height) }
         historyTextures = (0..<2).compactMap { _ in target(width, height) }
         bloomTextures = (1...Self.bloomLevels).compactMap { target(width >> $0, height >> $0) }
         historyIndex = 0
         historyIsBlank = true
+    }
+
+    private static func makeTarget(_ device: MTLDevice, _ width: Int, _ height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: max(1, width), height: max(1, height), mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        return device.makeTexture(descriptor: descriptor)
     }
 
     // MARK: - Frame
@@ -445,14 +458,27 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // Pass 3 — glow. The trails feed it but it never feeds back into them, or the
         // picture would brighten itself to white.
-        if glow > 0.001 { renderBloom(from: picture, commandBuffer: commandBuffer) }
+        renderBloom(from: picture, addsGlow: glow > 0.001, commandBuffer: commandBuffer)
 
-        // Pass 4 — tone map, upscale if we rendered below native, and present.
+        // Pass 4 — flash limiter.
+        var weight: Float = limiterIsBlank ? 1 : 1 - exp(-Float(delta) / 0.5)
+        limiterIsBlank = false
+        let remembered = limiterTextures[limiterIndex]
+        limiterIndex = 1 - limiterIndex
+        let limiter = limiterTextures[limiterIndex]
+        fullscreenPass(commandBuffer, into: limiter, pipeline: limiterPipeline) {
+            $0.setFragmentBytes(&weight, length: MemoryLayout<Float>.size, index: 0)
+            $0.setFragmentTexture(self.bloomTextures[Self.bloomLevels - 1], index: 0)
+            $0.setFragmentTexture(remembered, index: 1)
+        }
+
+        // Pass 5 — tone map, upscale if we rendered below native, and present.
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: output) else { return false }
         encoder.setRenderPipelineState(presentPipeline)
         encoder.setFragmentBytes(&composite, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
         encoder.setFragmentTexture(picture, index: 0)
         encoder.setFragmentTexture(bloomTextures[0], index: 1)
+        encoder.setFragmentTexture(limiter, index: 2)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true
@@ -472,7 +498,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
     }
 
-    private func renderBloom(from picture: MTLTexture, commandBuffer: MTLCommandBuffer) {
+    private func renderBloom(from picture: MTLTexture, addsGlow: Bool, commandBuffer: MTLCommandBuffer) {
         var source = picture
         for (level, texture) in bloomTextures.enumerated() {
             var threshold: Float = level == 0 ? 0.55 : 0
@@ -482,6 +508,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             source = texture
         }
+        guard addsGlow else { return }          // the limiter only needs the shrunken picture
         for level in stride(from: bloomTextures.count - 1, to: 0, by: -1) {
             fullscreenPass(commandBuffer, into: bloomTextures[level - 1],
                            pipeline: bloomUpPipeline, load: .load) {
@@ -569,7 +596,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms.bass = audio.bass
         uniforms.mid = audio.mid
         uniforms.treble = audio.treble
-        uniforms.beat = audio.beat
+        uniforms.beat = beatLight.follow(audio.beat, dt: dt)
         uniforms.beatPhase = easedBeatPhase
         uniforms.tempoPhase = audio.tempoPhase
         uniforms.bpm = audio.bpm
@@ -582,20 +609,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms.spectrogramCursor = Float((Double(spectrogramRow) - 0.5 + spectrogramClock)
                                            / Double(Self.spectrogramRows))
         uniforms.hue = shiftAmount * (0.06 + 0.09 * sin(shiftPhase * 2 * .pi))
-        uniforms.edrScale = edrEnabled ? min(3, max(1, headroom)) : 1
+        // Twice ordinary white is plenty for a highlight. Beyond that, every thin bright line
+        // that moves reads as a flash.
+        uniforms.edrScale = edrEnabled ? min(2, max(1, headroom)) : 1
         uniforms.palette = (paletteStops[0], paletteStops[1], paletteStops[2], paletteStops[3])
     }
 
     private func upload(_ audio: AudioFrame, delta: Double) {
         func write(_ left: [Float], _ right: [Float], to texture: MTLTexture, row: Int) {
-            for index in 0..<left.count {
-                interleaved[index * 2] = left[index]
-                interleaved[index * 2 + 1] = right[index]
-            }
-            interleaved.withUnsafeBytes { bytes in
-                texture.replace(region: MTLRegionMake2D(0, row, left.count, 1), mipmapLevel: 0,
+            let width = curve.draw(left, right)
+            curve.points.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, row, width, 1), mipmapLevel: 0,
                                 withBytes: bytes.baseAddress!,
-                                bytesPerRow: left.count * 2 * MemoryLayout<Float>.size)
+                                bytesPerRow: width * MemoryLayout<SIMD2<Float>>.stride)
             }
         }
         write(audio.waveformLeft, audio.waveformRight, to: waveTextures[frameSlot], row: 0)
@@ -611,12 +637,13 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// New textures hold whatever was in that memory before; history must start silent.
     private func clearSpectrogram() {
-        let zeros = [Float](repeating: 0, count: SpectrumAnalyzer.bandCount * 2 * Self.spectrogramRows)
+        let width = spectrogramTexture.width
+        let zeros = [SIMD2<Float>](repeating: .zero, count: width * Self.spectrogramRows)
         zeros.withUnsafeBytes { bytes in
             spectrogramTexture.replace(
-                region: MTLRegionMake2D(0, 0, SpectrumAnalyzer.bandCount, Self.spectrogramRows),
+                region: MTLRegionMake2D(0, 0, width, Self.spectrogramRows),
                 mipmapLevel: 0, withBytes: bytes.baseAddress!,
-                bytesPerRow: SpectrumAnalyzer.bandCount * 2 * MemoryLayout<Float>.size)
+                bytesPerRow: width * MemoryLayout<SIMD2<Float>>.stride)
         }
     }
 
@@ -659,9 +686,72 @@ final class Renderer: NSObject, MTKViewDelegate {
         transition = 1
         easedTrail = trail
         historyIsBlank = true
+        limiterIsBlank = true
         sceneTextures = []
         historyTextures = []
         carriedHistory = nil
+    }
+}
+
+/// Redraws a row of values as a finer, smooth curve (a cubic B-spline).
+///
+/// The shaders join neighbouring values with straight lines, which shows as corners
+/// wherever sound is drawn as an outline. Rounding the row once here, instead of at every
+/// pixel, costs the GPU nothing.
+struct CurveRow {
+    /// Points drawn for each value that came in.
+    static let detail = 4
+
+    /// Left in .x, right in .y.
+    private(set) var points: [SIMD2<Float>] = []
+
+    private static let weights: [SIMD4<Float>] = (0..<detail).map { step in
+        let f = ((Float(step) + 0.5) / Float(detail) + 0.5).truncatingRemainder(dividingBy: 1), g = 1 - f
+        return SIMD4(g * g * g, 4 - 6 * f * f + 3 * f * f * f, 4 - 6 * g * g + 3 * g * g * g, f * f * f) / 6
+    }
+
+    /// Returns how many points were drawn.
+    mutating func draw(_ left: [Float], _ right: [Float]) -> Int {
+        let count = min(left.count, right.count), width = count * Self.detail
+        if points.count < width { points = .init(repeating: .zero, count: width) }
+        func value(_ index: Int) -> SIMD2<Float> {
+            let index = min(max(index, 0), count - 1)
+            return SIMD2(left[index], right[index])
+        }
+        for index in 0..<count {
+            for step in 0..<Self.detail {
+                // Points in the first half of a value's span lean on the value before it.
+                let base = step < Self.detail / 2 ? index - 1 : index
+                let weight = Self.weights[step]
+                let before = value(base - 1) * weight.x + value(base) * weight.y
+                points[index * Self.detail + step] = before + value(base + 1) * weight.z + value(base + 2) * weight.w
+            }
+        }
+        return width
+    }
+}
+
+/// Turns detected beats into light that swells instead of strobing.
+///
+/// The detector's pulse goes from nothing to full in one frame, up to eight times a
+/// second. As light that is a strobe, so hits in quick succession are played down and
+/// each one takes a few frames to arrive.
+struct BeatLight {
+    private var last: Float = 0
+    private var sinceHit: Float = 1
+    private var strength: Float = 1
+    private var value: Float = 0
+
+    mutating func follow(_ beat: Float, dt: Float) -> Float {
+        sinceHit += dt
+        if beat > last + 0.3 {
+            strength = min(1, sinceHit / 0.45)
+            sinceHit = 0
+        }
+        last = beat
+        let target = beat * strength
+        value += (target - value) * (1 - exp(-dt / (target > value ? 0.040 : 0.16)))
+        return value
     }
 }
 

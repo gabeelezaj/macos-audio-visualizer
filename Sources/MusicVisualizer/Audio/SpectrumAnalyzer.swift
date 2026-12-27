@@ -344,8 +344,9 @@ final class SpectrumAnalyzer {
         }
 
         // --- Display bands ---------------------------------------------------
-        let attack = coefficient(tau: 0.010 + 0.055 * smoothing, dt: dt)
-        let release = coefficient(tau: 0.055 + 0.40 * smoothing, dt: dt)
+        // Even at the twitchy end these stay slow enough that fast drums don't strobe.
+        let attack = coefficient(tau: 0.026 + 0.023 * smoothing, dt: dt)
+        let release = coefficient(tau: 0.150 + 0.21 * smoothing, dt: dt)
         var loudestBand: Float = 0
 
         for (index, range) in bandRanges.enumerated() {
@@ -730,7 +731,9 @@ final class SpectrumAnalyzer {
         for index in 0..<span { peak = max(peak, abs(monoSamples[origin + index])) }
         // Turning the volume down shouldn't flatten the trace, but hiss shouldn't fill it.
         let scale = 0.85 / peak * min(1, peak / 0.004) * min(1.4, 0.35 + levelEnv)
-        let smoothingWeight = coefficient(tau: 0.004 + 0.022 * smoothing, dt: dt)
+        // Slow enough that a snare bends the trace instead of replacing it: redrawing the
+        // whole string every frame looks like flicker.
+        let smoothingWeight = coefficient(tau: 0.050, dt: dt)
 
         for index in 0..<Self.waveformCount {
             let offset = origin + index * 2

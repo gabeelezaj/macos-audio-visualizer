@@ -208,6 +208,12 @@ if let flag = CommandLine.arguments.firstIndex(of: "--render"),
     MainActor.assumeIsolated { RenderCheck.run(directory: directory) }
 }
 
+// Offscreen measurement of how much each visualization flashes.
+if let flag = CommandLine.arguments.firstIndex(of: "--flash") {
+    let number = CommandLine.arguments.count > flag + 1 ? Int(CommandLine.arguments[flag + 1]) : nil
+    MainActor.assumeIsolated { RenderCheck.runFlash(mode: number) }
+}
+
 // Headless capture check, used to verify permissions and the audio path.
 if let flag = CommandLine.arguments.firstIndex(of: "--diagnose") {
     let path = CommandLine.arguments.count > flag + 1 ? CommandLine.arguments[flag + 1] : nil

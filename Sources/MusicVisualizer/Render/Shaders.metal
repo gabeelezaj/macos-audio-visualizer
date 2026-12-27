@@ -95,7 +95,8 @@ static inline float3 paletteColor(float t, constant Uniforms &u) {
     return mix(u.palette[index].rgb, u.palette[next].rgb, f);
 }
 
-/// Both data textures carry left in .r and right in .g.
+/// Both data textures carry left in .r and right in .g. Rows arrive already drawn as fine,
+/// smooth curves (see `CurveRow`), so one linear lookup reads them without corners.
 static inline float2 spectrumStereo(texture2d<float> spectrum, float t) {
     return spectrum.sample(linearSampler, float2(clamp(t, 0.0, 1.0), 0.5)).rg;
 }
@@ -305,9 +306,12 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
         texture2d<float> history [[texture(2)]]) {
     float2 uv = in.uv;
     float2 p = float2(uv.x * u.aspect, uv.y - 0.5);
-    float amplitude = 0.25 + u.level * 0.17;
+    // Loud music swings the string wider. Past a point it shouldn't also shine brighter:
+    // more light over more of the screen, moving faster, is what reads as flashing.
+    float light = min(u.level, 0.60);
+    float amplitude = 0.25 + min(u.level, 0.90) * 0.17;
     float pixel = 1.0 / u.resolution.y;
-    float width = max(pixel * 1.1, 0.0016 + 0.0016 * u.level + u.beat * 0.0012);
+    float width = max(pixel * 1.1, 0.0016 + 0.0016 * light + u.beat * 0.0012);
 
     // True distance to the curve, not just the vertical gap: steep parts would
     // otherwise come out thin and broken up.
@@ -345,7 +349,7 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
         float slope = (slowWave(wave, x + e) * swing - y) / (e * u.aspect);
         float d = abs(p.y - y) / sqrt(1.0 + slope * slope);
         float3 tint = paletteColor(0.20 + f * 0.34, u);
-        color += tint * (exp(-d / (pixel * 1.3)) * 0.42 + exp(-d / 0.010) * 0.075) * (0.35 + u.level * 0.9);
+        color += tint * (exp(-d / (pixel * 1.3)) * 0.42 + exp(-d / 0.010) * 0.075) * (0.35 + light * 0.9);
     }
 
     for (int channel = 0; channel < 2; ++channel) {
@@ -359,7 +363,7 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
         // Light hanging between the string and its resting line.
         float inside = smoothstep(0.0, 0.012, p.y * sign(y)) * smoothstep(abs(y) + pixel, abs(y) - pixel, abs(p.y));
         float climb = saturate(abs(p.y) / 0.16);
-        color += tint * inside * climb * climb * 0.16 * (0.3 + u.level);
+        color += tint * inside * climb * climb * 0.16 * (0.3 + light);
     }
 
     float haze = spectrumSmooth(spectrum, uv.x, 0.03);
@@ -478,7 +482,7 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
         texture2d<float> history [[texture(2)]]) {
     float2 uv = in.uv;
     const float now = 0.88;                     // history to the left, the live edge to the right
-    float2 texel = 1.0 / float2(history.get_width(), history.get_height());
+    float2 texel = 1.0 / float2(128.0, history.get_height());       // one band, one row
     float3 color = u.palette[0].rgb * 0.10;
 
     if (uv.x < now) {
@@ -504,14 +508,18 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
         color *= smoothstep(0.0, 0.22, uv.x) * mix(1.0, 0.42, age);
     } else {
         // The live edge: this instant's spectrum standing on its side.
-        float2 live = spectrumStereo(spectrum, uv.y);
-        float value = saturate((live.x + live.y) * 0.5);
+        const float e = 0.004;
+        float value = saturate(spectrumSmooth(spectrum, uv.y, 0.009));
+        float slope = (spectrumSmooth(spectrum, uv.y + e, 0.009) - spectrumSmooth(spectrum, uv.y - e, 0.009)) / (2.0 * e);
         float x = (uv.x - now) / (1.0 - now);
         float pixel = 1.0 / (u.resolution.x * (1.0 - now));
         float length = value * 0.90;
+        // Distance to the outline itself, so it keeps one thickness on slopes and level runs.
+        slope *= 0.90 * (1.0 - now) * u.aspect;
+        float away = abs(x - length) / sqrt(1.0 + slope * slope);
         float3 tint = paletteColor(0.20 + uv.y * 0.36, u);
         color += tint * smoothstep(length + pixel, length - pixel, x) * (0.10 + 0.55 * saturate(x / max(length, 0.01)));
-        color += mix(tint, float3(1.0), 0.3) * exp(-abs(x - length) / (pixel * 2.2)) * (0.25 + value);
+        color += mix(tint, float3(1.0), 0.3) * exp(-away / (pixel * 2.2)) * (0.25 + value);
     }
 
     color += mix(paletteColor(0.20 + uv.y * 0.36, u), float3(1.0), 0.3) * exp(-abs(uv.x - now) * u.resolution.x / 1.6)
@@ -801,7 +809,10 @@ fragment float4 ridges_fragment(VertexOut in [[stage_in]],
         float a = order / float(ridgeCount);
         float base = 0.07 + 0.70 * (1.0 - exp(-a * 1.7)) / (1.0 - exp(-1.7));
         float across = x / mix(0.98, 0.60, a);
-        float reach = abs(across);
+        // Rounded off at zero: the sides mirror each other, and would meet in a sharp crease.
+        const float crease = 0.045;
+        float bend = sqrt(across * across + crease * crease);
+        float reach = bend - crease;
         if (reach > 1.0) { continue; }
 
         float height = mix(0.31, 0.13, a);
@@ -811,12 +822,8 @@ fragment float4 ridges_fragment(VertexOut in [[stage_in]],
         float row = u.spectrogramCursor - order * rowsPerRidge / rowCount;
         float envelope = 1.0 - smoothstep(0.62, 1.0, reach);
         const float e = 0.004;
-        // Two readings a band apart round off the spikes a single one leaves.
-        const float soft = 0.005;
-        float2 here = (history.sample(historySampler, float2(reach * 0.92 - soft, row)).rg
-                     + history.sample(historySampler, float2(reach * 0.92 + soft, row)).rg) * 0.5;
-        float2 next = (history.sample(historySampler, float2((reach + e) * 0.92 - soft, row)).rg
-                     + history.sample(historySampler, float2((reach + e) * 0.92 + soft, row)).rg) * 0.5;
+        float2 here = history.sample(historySampler, float2(reach * 0.92, row)).rg;
+        float2 next = history.sample(historySampler, float2((reach + e) * 0.92, row)).rg;
         // Meet at the average in the middle so the two channels join without a step.
         float side = 0.5 + 0.5 * smoothstep(0.0, 0.10, reach);
         float v0 = across < 0.0 ? mix(here.y, here.x, side) : mix(here.x, here.y, side);
@@ -825,7 +832,7 @@ fragment float4 ridges_fragment(VertexOut in [[stage_in]],
         v1 = v1 * sqrt(max(v1, 0.0)) * envelope * height;
 
         float crest = base + v0;
-        float slope = (v1 - v0) / (e * mix(0.98, 0.60, a) * 0.5 * u.aspect);
+        float slope = (v1 - v0) / (e * mix(0.98, 0.60, a) * 0.5 * u.aspect) * abs(across) / bend;
         float drop = uv.y - crest;
         float distance = drop / sqrt(1.0 + slope * slope);
         // New ridges fade in at the front, old ones into the distance.
@@ -893,7 +900,23 @@ fragment float4 copy_fragment(VertexOut in [[stage_in]], texture2d<float> source
     return float4(source.sample(linearSampler, float2(in.uv.x, 1.0 - in.uv.y)).rgb, 1.0);
 }
 
-// Glow: shrink the picture repeatedly, then add each size back into the one above.
+/// Hue-preserving tone map.
+///
+/// Running ACES per channel pulls every bright pixel toward white, which is death
+/// for neon. Tone-map the peak channel instead and keep the colour ratio, then
+/// whiten only where the result is genuinely near clipping.
+static inline float3 tonemap(float3 color) {
+    float peak = max(max(color.r, color.g), color.b);
+    if (peak < 1e-5) return color;
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    float mapped = saturate((peak * (a * peak + b)) / (peak * (c * peak + d) + e));
+    float3 ratio = color / peak;
+    ratio = mix(ratio, float3(1.0), pow(mapped, 5.0) * 0.4);
+    return ratio * mapped;
+}
+
+// Glow: shrink the picture repeatedly, then add each size back into the one above. The
+// alpha channel carries how bright the picture will look on screen, for the flash limiter.
 fragment float4 bloom_down_fragment(VertexOut in [[stage_in]],
                                     constant float &threshold [[buffer(0)]],
                                     texture2d<float> source [[texture(0)]]) {
@@ -905,13 +928,34 @@ fragment float4 bloom_down_fragment(VertexOut in [[stage_in]],
     sum += source.sample(linearSampler, uv + texel * float2(-1.0,  1.0)).rgb;
     sum += source.sample(linearSampler, uv + texel * float2( 1.0,  1.0)).rgb;
     sum /= 8.0;
+    float light = source.sample(linearSampler, uv).a;
     if (threshold > 0.0) {
+        light = dot(pow(tonemap(sum), float3(2.2)), float3(0.2126, 0.7152, 0.0722));
         // Only light sources glow; letting midtones through just fogs the picture.
         float peak = max(max(sum.r, sum.g), sum.b);
         sum *= smoothstep(threshold * 0.5, threshold * 2.0, peak);
         sum /= 1.0 + max(0.0, peak - 2.0) * 0.5;       // tame single-pixel fireflies
     }
-    return float4(sum, 1.0);
+    return float4(sum, light);
+}
+
+/// Flash limiter. Keeps a slow running average of the picture's brightness, and works out
+/// how far to hold the current frame back toward it. It watches the finished picture, so
+/// it catches a sudden change whatever caused it, and leaves movement and shape alone.
+/// One pixel: .r is the running average, .g the correction.
+fragment float4 limiter_fragment(VertexOut in [[stage_in]],
+                                 constant float &weight [[buffer(0)]],
+                                 texture2d<float> glow [[texture(0)]],
+                                 texture2d<float> previous [[texture(1)]]) {
+    float now = 0.0;
+    for (int y = 0; y < 18; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            now += glow.sample(linearSampler, (float2(x, y) + 0.5) / float2(32.0, 18.0)).a;
+        }
+    }
+    now = now / 576.0 + 0.002;
+    float usual = mix(previous.read(uint2(0)).r, now, weight);
+    return float4(usual, clamp(pow(usual / now, 0.75), 0.45, 1.30), 0.0, 1.0);
 }
 
 fragment float4 bloom_up_fragment(VertexOut in [[stage_in]], texture2d<float> source [[texture(0)]]) {
@@ -928,25 +972,11 @@ fragment float4 bloom_up_fragment(VertexOut in [[stage_in]], texture2d<float> so
     return float4(sum / 16.0, 1.0);
 }
 
-/// Hue-preserving tone map.
-///
-/// Running ACES per channel pulls every bright pixel toward white, which is death
-/// for neon. Tone-map the peak channel instead and keep the colour ratio, then
-/// whiten only where the result is genuinely near clipping.
-static inline float3 tonemap(float3 color) {
-    float peak = max(max(color.r, color.g), color.b);
-    if (peak < 1e-5) return color;
-    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
-    float mapped = saturate((peak * (a * peak + b)) / (peak * (c * peak + d) + e));
-    float3 ratio = color / peak;
-    ratio = mix(ratio, float3(1.0), pow(mapped, 5.0) * 0.4);
-    return ratio * mapped;
-}
-
 fragment float4 present_fragment(VertexOut in [[stage_in]],
                                  constant CompositeUniforms &c [[buffer(0)]],
                                  texture2d<float> scene [[texture(0)]],
-                                 texture2d<float> bloom [[texture(1)]]) {
+                                 texture2d<float> bloom [[texture(1)]],
+                                 texture2d<float> limiter [[texture(2)]]) {
     float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
     float3 color = scene.sample(linearSampler, uv).rgb;
     if (c.glow > 0.001) { color += bloom.sample(linearSampler, uv).rgb * c.glow; }
@@ -960,7 +990,7 @@ fragment float4 present_fragment(VertexOut in [[stage_in]],
     // The framebuffer is extended-linear, so undo sRGB. Only the brightest parts are
     // pushed into the display's headroom: scaling everything would just be a
     // brightness knob, while this keeps the picture and lets the lights be lights.
-    float3 linearColor = pow(color, float3(2.2));
+    float3 linearColor = pow(color, float3(2.2)) * limiter.read(uint2(0)).g;
     float peak = max(max(color.r, color.g), color.b);
     float highlight = smoothstep(0.62, 1.0, peak);
     return float4(linearColor * mix(1.0, c.edrScale, highlight * highlight), 1.0);
