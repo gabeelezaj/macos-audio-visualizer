@@ -78,7 +78,8 @@ extension AudioObjectID {
     // MARK: - Convenience
 
     static func defaultOutputDevice() throws -> AudioObjectID {
-        try AudioObjectID.system.read(kAudioHardwarePropertyDefaultSystemOutputDevice,
+        // Not `DefaultSystemOutputDevice`: that one is only where alert sounds go.
+        try AudioObjectID.system.read(kAudioHardwarePropertyDefaultOutputDevice,
                                       default: AudioObjectID.unknown)
     }
 

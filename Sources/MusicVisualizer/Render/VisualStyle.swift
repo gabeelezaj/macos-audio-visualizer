@@ -4,6 +4,13 @@ import simd
 enum VisualMode: Int, CaseIterable, Identifiable, Codable {
     case aurora, bars, waveform, radial, tunnel, particles, liquid, grid
     case spectrogram, kaleidoscope, vectorscope
+    case flow, ridges
+
+    /// Bare keys that pick a mode, in raw-value order: the number row, left to right.
+    static let shortcuts = Array("1234567890-=\\")
+    var shortcut: String {
+        rawValue < Self.shortcuts.count ? String(Self.shortcuts[rawValue]) : ""
+    }
 
     var id: Int { rawValue }
 
@@ -20,6 +27,8 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .spectrogram: "Waterfall"
         case .kaleidoscope: "Kaleidoscope"
         case .vectorscope: "Vectorscope"
+        case .flow: "Flow"
+        case .ridges: "Ridges"
         }
     }
 
@@ -27,7 +36,7 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         switch self {
         case .aurora: "Flowing gradient clouds"
         case .bars: "Mirrored frequency bars"
-        case .waveform: "Triggered oscilloscope"
+        case .waveform: "Self-locking oscilloscope"
         case .radial: "Radial spectrum flower"
         case .tunnel: "Flight through a corridor"
         case .particles: "Beat-reactive motes"
@@ -36,6 +45,8 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .spectrogram: "Scrolling frequency history"
         case .kaleidoscope: "Mirrored symmetry"
         case .vectorscope: "Stereo field, drawn by the music"
+        case .flow: "A hundred thousand drifting motes"
+        case .ridges: "The last few seconds as mountains"
         }
     }
 
@@ -52,6 +63,8 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .spectrogram: "square.grid.3x3.fill"
         case .kaleidoscope: "snowflake"
         case .vectorscope: "circle.dotted"
+        case .flow: "wind"
+        case .ridges: "mountain.2.fill"
         }
     }
 
@@ -68,6 +81,8 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .spectrogram: "spectrogram_fragment"
         case .kaleidoscope: "kaleidoscope_fragment"
         case .vectorscope: "vectorscope_fragment"
+        case .flow: "flow_fragment"
+        case .ridges: "ridges_fragment"
         }
     }
 
@@ -85,28 +100,37 @@ enum VisualMode: Int, CaseIterable, Identifiable, Codable {
         case .spectrogram: 0.0
         case .kaleidoscope: 0.35
         case .vectorscope: 0.72
+        case .flow: 0.80
+        case .ridges: 0.0
         }
     }
 
     /// Extra geometry drawn on top of the fullscreen pass.
     ///
-    /// The vectorscope plots left against right as a dense cloud of points. Doing
-    /// that in a fragment shader would mean hundreds of texture fetches per pixel;
-    /// as point primitives it is one vertex per sample.
+    /// The vectorscope plots left against right as a dense cloud of points, and Flow
+    /// draws a particle simulation. As point primitives each is one vertex per point;
+    /// in a fragment shader it would be hundreds of lookups per pixel.
     var overlay: Overlay {
-        self == .vectorscope ? .stereoPoints : .none
+        switch self {
+        case .vectorscope: .stereoPoints
+        case .flow: .particles
+        default: .none
+        }
     }
 
     enum Overlay {
         case none
         case stereoPoints
+        case particles
     }
 }
 
-struct Palette: Identifiable, Hashable {
+struct Palette: Identifiable, Hashable, Sendable {
     let id: Int
     let name: String
     let stops: [SIMD4<Float>]
+
+    static let albumID = 100
 
     private static func rgb(_ hex: UInt32) -> SIMD4<Float> {
         SIMD4(Float((hex >> 16) & 0xFF) / 255,

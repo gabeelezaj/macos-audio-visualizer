@@ -150,7 +150,7 @@ final class SystemAudioTap: @unchecked Sendable {
     // MARK: - Output device changes
 
     private func installDefaultDeviceListener() {
-        var address = AudioObjectID.address(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        var address = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.onDefaultDeviceChange?()
         }
@@ -160,7 +160,7 @@ final class SystemAudioTap: @unchecked Sendable {
 
     private func removeDefaultDeviceListener() {
         guard let deviceListenerBlock else { return }
-        var address = AudioObjectID.address(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        var address = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
         AudioObjectRemovePropertyListenerBlock(.system, &address, ioQueue, deviceListenerBlock)
         self.deviceListenerBlock = nil
     }

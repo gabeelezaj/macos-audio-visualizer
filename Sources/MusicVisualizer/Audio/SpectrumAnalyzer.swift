@@ -6,7 +6,7 @@ struct AudioFrame {
     var spectrum: [Float]        // mono, `bandCount` log-spaced bands, 0...1
     var spectrumLeft: [Float]
     var spectrumRight: [Float]
-    var waveformLeft: [Float]    // `waveformCount` samples, -1...1, zero-crossing aligned
+    var waveformLeft: [Float]    // `waveformCount` samples, -1...1, aligned to the previous frame
     var waveformRight: [Float]
     var level: Float             // smoothed loudness, 0...1
     var bass: Float
@@ -63,6 +63,11 @@ private final class ChannelProcessor {
         samples.deallocate()
     }
 
+    /// Takes the newest samples from the end of a longer buffer.
+    func loadTail(of source: UnsafeMutablePointer<Float>, count: Int) {
+        samples.update(from: source + (count - size), count: size)
+    }
+
     func transform(window: [Float], fft: vDSP.FFT<DSPSplitComplex>) {
         let input = UnsafeBufferPointer(start: samples, count: size)
         window.withUnsafeBufferPointer { windowBuffer in
@@ -91,18 +96,40 @@ private final class ChannelProcessor {
 
 /// Turns raw stereo samples into the handful of numbers a visualizer actually wants.
 ///
-/// The chain is: Hann window → real FFT per channel → magnitude → per-octave pink
-/// tilt → log-spaced bands → auto gain → asymmetric (fast-attack, slow-release)
+/// The chain is: Hann window → two real FFTs per channel (long for bass detail, short
+/// for treble that lands on time) → magnitude → per-octave pink tilt → log-spaced bands → auto gain → asymmetric (fast-attack, slow-release)
 /// smoothing. Auto gain is what keeps a quiet acoustic track as lively as a loud one.
 final class SpectrumAnalyzer {
     static let bandCount = 128
     static let waveformCount = 512
+
+    private struct BandRange {
+        var lower: Int
+        var upper: Int
+        /// Fractional FFT bin at the band's centre, for bands narrower than one bin.
+        var centreBin: Float
+        var isNarrow: Bool
+        var shortLower: Int
+        var shortUpper: Int
+        /// 0 = long window only, 1 = short window only.
+        var shortMix: Float
+        var tilt: Float
+    }
 
     private let fftSize = 4096
     private let halfSize: Int
     private let fft: vDSP.FFT<DSPSplitComplex>
     private let leftChannel: ChannelProcessor
     private let rightChannel: ChannelProcessor
+
+    // A 4096-sample window resolves bass but is 85 ms long, which smears a hi-hat
+    // across several frames. Highs are read from this much shorter one instead.
+    private let shortSize = 1024
+    private let shortFFT: vDSP.FFT<DSPSplitComplex>
+    private let shortLeft: ChannelProcessor
+    private let shortRight: ChannelProcessor
+    private let shortWindow: [Float]
+    private var shortMono: [Float]
 
     private var sampleRate: Float = 48_000
     private var window: [Float]
@@ -115,7 +142,7 @@ final class SpectrumAnalyzer {
     private var displayBands: [Float]
     private var displayLeft: [Float]
     private var displayRight: [Float]
-    private var bandRanges: [(lower: Int, upper: Int, tilt: Float)] = []
+    private var bandRanges: [BandRange] = []
     private var waveformLeft: [Float]
     private var waveformRight: [Float]
 
@@ -144,12 +171,24 @@ final class SpectrumAnalyzer {
     private var digitalSilenceTime: Float = 0
 
     // Tempo tracking
-    private var beatIntervals: [Float] = []
+    private static let envelopeRate: Float = 100
+    private var onsetEnvelope = [Float](repeating: 0, count: 1024)
+    private var envelopeIndex = 0
+    private var envelopeFilled = 0
+    private var envelopeClock: Float = 0
+    private var envelopeSteps = 0
+    private var previousOnset: Float = 0
+    private var previousShort: [Float] = []
+    private var shortReference: Float = 0
+    private var timeSinceEstimate: Float = 0
+    private var tempoTarget: Float = 0
+    private var disagreements = 0
     private var beatPeriod: Float = 0
     private var tempoPhase: Float = 0
     private var tempoConfidence: Float = 0
 
     private var idleTime: Float = 0
+    private var idleBlend: Float = 0
 
     /// 0.5 (tame) ... 2.0 (hot). Scales everything the shaders react to.
     var sensitivity: Float = 1.0
@@ -163,7 +202,16 @@ final class SpectrumAnalyzer {
         guard let fft = vDSP.FFT(log2n: 12, radix: .radix2, ofType: DSPSplitComplex.self) else {
             fatalError("Could not create FFT setup")
         }
+        guard let shortFFT = vDSP.FFT(log2n: 10, radix: .radix2, ofType: DSPSplitComplex.self) else {
+            fatalError("Could not create short FFT setup")
+        }
         self.fft = fft
+        self.shortFFT = shortFFT
+        shortLeft = ChannelProcessor(size: shortSize)
+        shortRight = ChannelProcessor(size: shortSize)
+        shortWindow = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized,
+                                  count: shortSize, isHalfWindow: false)
+        shortMono = .init(repeating: 0, count: shortSize / 2)
         leftChannel = ChannelProcessor(size: fftSize)
         rightChannel = ChannelProcessor(size: fftSize)
         window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized,
@@ -202,9 +250,17 @@ final class SpectrumAnalyzer {
             let f1 = minHz * pow(maxHz / minHz, t1)
             let lower = max(1, Int(f0 / binWidth))
             let upper = max(lower + 1, min(halfSize - 1, Int(f1 / binWidth) + 1))
+            let shortWidth = sampleRate / Float(shortSize)
+            let shortLower = max(1, Int(f0 / shortWidth))
+            let shortUpper = max(shortLower + 1, min(shortSize / 2 - 1, Int(f1 / shortWidth) + 1))
             let centre = sqrt(f0 * f1)
             let tilt = min(20, max(-6, 3.2 * log2(centre / 180)))   // dB
-            return (lower, upper, tilt)
+            // Crossfade between the two windows over the octave above 900 Hz.
+            let mix = min(1, max(0, log2(centre / 900)))
+            return BandRange(lower: lower, upper: upper, centreBin: centre / binWidth,
+                             isNarrow: f1 - f0 < binWidth * 1.5,
+                             shortLower: shortLower, shortUpper: shortUpper,
+                             shortMix: mix, tilt: tilt)
         }
     }
 
@@ -251,17 +307,24 @@ final class SpectrumAnalyzer {
         leftRMS = sqrt(leftRMS * inverseCount)
         rightRMS = sqrt(rightRMS * inverseCount)
 
-        let rms = midRMS
+        let rms = max(midRMS, sideRMS)      // a fully anti-phase signal isn't silence
         silentTime = rms < 2e-5 ? silentTime + dt : 0
         let isSilent = silentTime > 1.5
 
-        let peakSample = vDSP.maximumMagnitude(monoSamples)
-        digitalSilenceTime = peakSample == 0 ? digitalSilenceTime + dt : 0
+        digitalSilenceTime = leftRMS == 0 && rightRMS == 0 ? digitalSilenceTime + dt : 0
 
         leftChannel.transform(window: window, fft: fft)
         rightChannel.transform(window: window, fft: fft)
         for bin in 0..<halfSize {
             monoMagnitudes[bin] = (leftChannel.magnitudes[bin] + rightChannel.magnitudes[bin]) * 0.5
+        }
+
+        shortLeft.loadTail(of: leftChannel.samples, count: fftSize)
+        shortRight.loadTail(of: rightChannel.samples, count: fftSize)
+        shortLeft.transform(window: shortWindow, fft: shortFFT)
+        shortRight.transform(window: shortWindow, fft: shortFFT)
+        for bin in 0..<(shortSize / 2) {
+            shortMono[bin] = (shortLeft.magnitudes[bin] + shortRight.magnitudes[bin]) * 0.5
         }
 
         // --- Display bands ---------------------------------------------------
@@ -270,15 +333,15 @@ final class SpectrumAnalyzer {
         var loudestBand: Float = 0
 
         for (index, range) in bandRanges.enumerated() {
-            let mono = bandValue(monoMagnitudes, range)
+            let mono = bandValue(monoMagnitudes, shortMono, range)
             loudestBand = max(loudestBand, mono)
             smoothedBands[index] = follow(smoothedBands[index], min(1.4, mono * gain * sensitivity),
                                           attack: attack, release: release)
             smoothedLeft[index] = follow(smoothedLeft[index],
-                                         min(1.4, bandValue(leftChannel.magnitudes, range) * gain * sensitivity),
+                                         min(1.4, bandValue(leftChannel.magnitudes, shortLeft.magnitudes, range) * gain * sensitivity),
                                          attack: attack, release: release)
             smoothedRight[index] = follow(smoothedRight[index],
-                                          min(1.4, bandValue(rightChannel.magnitudes, range) * gain * sensitivity),
+                                          min(1.4, bandValue(rightChannel.magnitudes, shortRight.magnitudes, range) * gain * sensitivity),
                                           attack: attack, release: release)
         }
 
@@ -292,9 +355,12 @@ final class SpectrumAnalyzer {
         gain += (targetGain - gain) * coefficient(tau: 0.5, dt: dt)
 
         // --- Bands -----------------------------------------------------------
-        let bassRaw = energy(in: binRange(25, 160), floor: -70, ceiling: -14)
-        let midRaw = energy(in: binRange(160, 2_000), floor: -74, ceiling: -18)
-        let trebleRaw = energy(in: binRange(2_000, 12_000), floor: -84, ceiling: -26)
+        let bassRaw = energy(of: monoMagnitudes, in: binRange(25, 160), floor: -70, ceiling: -14)
+        let midRaw = energy(of: monoMagnitudes, in: binRange(160, 2_000), floor: -74, ceiling: -18)
+        // The same sound reads 6 dB hotter per bin in a window a quarter as long.
+        let shortWidth = sampleRate / Float(shortSize)
+        let trebleBins = Int(2_000 / shortWidth)..<min(shortSize / 2, Int(12_000 / shortWidth))
+        let trebleRaw = energy(of: shortMono, in: trebleBins, floor: -78, ceiling: -20)
         // Typical music sits near -18 dBFS RMS; this puts that around 0.6 and
         // leaves genuine peaks room to reach 1.0 instead of pinning there.
         let levelRaw = min(1.2, sqrt(rms * 2.4))
@@ -312,7 +378,8 @@ final class SpectrumAnalyzer {
 
         let onset = spectralFlux(in: binRange(25, 220), dt: dt)
         detectBeat(onset: onset, isSilent: isSilent, dt: dt)
-        trackTempo(dt: dt)
+        // Kicks carry most of the pulse, but hats and snares settle which one it is.
+        trackTempo(onset: min(3, onset) + 0.5 * min(3, highFlux(dt: dt)), isSilent: isSilent, dt: dt)
         blurBands()
         buildWaveform(dt: dt, left: leftBuffer, right: rightBuffer)
 
@@ -336,27 +403,51 @@ final class SpectrumAnalyzer {
                                isDigitalSilence: digitalSilenceTime > 2.5,
                                isIdle: false)
 
-        if isSilent && idleAnimation {
-            applyIdleAnimation(to: &frame, dt: dt)
+        // Ease in and out of the idle motion; cutting between the two is a visible jump.
+        let wantsIdle = isSilent && idleAnimation
+        idleBlend += ((wantsIdle ? 1 : 0) - idleBlend) * coefficient(tau: wantsIdle ? 0.8 : 0.08, dt: dt)
+        if idleBlend > 0.002 {
+            applyIdleAnimation(to: &frame, amount: idleBlend, dt: dt)
         } else {
             idleTime = 0
         }
+        frame.isIdle = wantsIdle
         return frame
     }
 
-    private func bandValue(_ magnitudes: [Float], _ range: (lower: Int, upper: Int, tilt: Float)) -> Float {
+    private func bandValue(_ long: [Float], _ short: [Float], _ range: BandRange) -> Float {
+        var decibels: Float = 0
+        if range.shortMix < 1 {
+            // In the deep bass several bands share one FFT bin. Interpolating between
+            // bins gives a smooth curve where picking a bin would draw a staircase.
+            let value: Float
+            if range.isNarrow {
+                let bin = min(halfSize - 2, max(1, Int(range.centreBin)))
+                let fraction = min(1, max(0, range.centreBin - Float(bin)))
+                value = long[bin] + (long[bin + 1] - long[bin]) * fraction
+            } else {
+                value = blendedPeak(long, range.lower, range.upper)
+            }
+            decibels += 20 * log10(value + 1e-9) * (1 - range.shortMix)
+        }
+        if range.shortMix > 0 {
+            // Tones read the same in both windows and noise reads 6 dB hotter in the
+            // short one; music is a mix, so split the difference.
+            let value = blendedPeak(short, range.shortLower, range.shortUpper)
+            decibels += (20 * log10(value + 1e-9) - 3) * range.shortMix
+        }
+        return min(1.6, max(0, (decibels + range.tilt + 78) / 66))   // -78 dBFS ... -12 dBFS
+    }
+
+    /// Peak keeps transients punchy, mean keeps the shape stable.
+    private func blendedPeak(_ magnitudes: [Float], _ lower: Int, _ upper: Int) -> Float {
         var peak: Float = 0
         var sum: Float = 0
-        for bin in range.lower..<range.upper {
-            let value = magnitudes[bin]
-            peak = max(peak, value)
-            sum += value
+        for bin in lower..<upper {
+            peak = max(peak, magnitudes[bin])
+            sum += magnitudes[bin]
         }
-        let count = Float(range.upper - range.lower)
-        // Peak keeps transients punchy, mean keeps the shape stable.
-        let blended = peak * 0.7 + (sum / count) * 0.3
-        let decibels = 20 * log10(blended + 1e-9) + range.tilt
-        return min(1.6, max(0, (decibels + 78) / 66))          // -78 dBFS ... -12 dBFS
+        return peak * 0.7 + (sum / Float(upper - lower)) * 0.3
     }
 
     private func follow(_ current: Float, _ target: Float, attack: Float, release: Float) -> Float {
@@ -364,10 +455,10 @@ final class SpectrumAnalyzer {
                          : current + (target - current) * release
     }
 
-    private func energy(in range: Range<Int>, floor: Float, ceiling: Float) -> Float {
+    private func energy(of magnitudes: [Float], in range: Range<Int>, floor: Float, ceiling: Float) -> Float {
         guard !range.isEmpty else { return 0 }
         var sum: Float = 0
-        for bin in range { sum += monoMagnitudes[bin] * monoMagnitudes[bin] }
+        for bin in range { sum += magnitudes[bin] * magnitudes[bin] }
         let mean = sqrt(sum / Float(range.count))
         let decibels = 20 * log10(mean + 1e-9)
         return min(1.5, max(0, (decibels - floor) / (ceiling - floor)))
@@ -433,6 +524,20 @@ final class SpectrumAnalyzer {
         return rise / (fluxReference + 1e-7) * ((1.0 / 60.0) / dt)
     }
 
+    /// The same measure for everything above 1.5 kHz, read from the short window.
+    private func highFlux(dt: Float) -> Float {
+        if previousShort.isEmpty { previousShort = shortMono }
+        var rise: Float = 0
+        var total: Float = 0
+        for bin in Int(1_500 / (sampleRate / Float(shortSize)))..<(shortSize / 2) {
+            rise += max(0, shortMono[bin] - previousShort[bin])
+            total += shortMono[bin]
+            previousShort[bin] = shortMono[bin]
+        }
+        shortReference += (total - shortReference) * coefficient(tau: 1.5, dt: dt)
+        return rise / (shortReference + 1e-6) * ((1.0 / 60.0) / dt)
+    }
+
     private func detectBeat(onset: Float, isSilent: Bool, dt: Float) {
         let threshold = fluxMean * (1.30 + min(0.9, fluxVariance * 9)) + 0.02
 
@@ -441,7 +546,6 @@ final class SpectrumAnalyzer {
         // (mean still at zero) all read as onsets.
         let settled = analysisTime > 0.5
         if settled, !isSilent, onset > threshold, onset > 0.05, timeSinceBeat > 0.12 {
-            recordBeatInterval(timeSinceBeat)
             beatPulse = 1
             beatPhase += 1
             timeSinceBeat = 0
@@ -457,67 +561,160 @@ final class SpectrumAnalyzer {
         fluxVariance += (deviation * deviation - fluxVariance) * weight
     }
 
-    /// Folds an inter-onset interval into the 60–190 BPM range before recording it.
-    ///
-    /// Detected onsets land on eighths as readily as quarters, so raw intervals
-    /// cluster around the true period *and* its halves and doubles. Folding by
-    /// octaves puts them all in one cluster that a median can resolve.
-    private func recordBeatInterval(_ interval: Float) {
-        guard interval > 0.15, interval < 4 else { return }
-        var folded = interval
-        while folded < 0.315 { folded *= 2 }      // faster than 190 BPM
-        while folded > 1.0 { folded /= 2 }        // slower than 60 BPM
-        beatIntervals.append(folded)
-        if beatIntervals.count > 24 { beatIntervals.removeFirst() }
+    /// Records onset strength on a fixed 100 Hz grid, whatever the display rate is.
+    private func recordOnsetEnvelope(_ onset: Float, dt: Float) {
+        let start = envelopeClock
+        envelopeClock += dt * Self.envelopeRate
+        while envelopeClock >= 1 {
+            // Interpolate between the last two frames at the grid point's exact time.
+            let step = dt * Self.envelopeRate
+            let fraction = step > 0 ? min(1, max(0, (1 - start + Float(envelopeSteps)) / step)) : 1
+            onsetEnvelope[envelopeIndex] = previousOnset + (onset - previousOnset) * fraction
+            envelopeIndex = (envelopeIndex + 1) % onsetEnvelope.count
+            envelopeFilled = min(onsetEnvelope.count, envelopeFilled + 1)
+            envelopeClock -= 1
+            envelopeSteps += 1
+        }
+        envelopeSteps = 0
+        previousOnset = onset
     }
 
-    private func trackTempo(dt: Float) {
-        if beatIntervals.count >= 6 {
-            let sorted = beatIntervals.sorted()
-            let median = sorted[sorted.count / 2]
-            // Confidence is simply how many intervals agree with the median.
-            let agreeing = beatIntervals.filter { abs($0 - median) < median * 0.14 }.count
-            let confidence = Float(agreeing) / Float(beatIntervals.count)
-            tempoConfidence += (confidence - tempoConfidence) * coefficient(tau: 1.0, dt: dt)
-            if confidence > 0.5 {
-                beatPeriod = beatPeriod > 0
-                    ? beatPeriod + (median - beatPeriod) * coefficient(tau: 1.5, dt: dt)
-                    : median
-            }
-        } else {
-            tempoConfidence += (0 - tempoConfidence) * coefficient(tau: 1.0, dt: dt)
+    /// Finds the beat period by autocorrelating the last ~10 s of onset strength.
+    ///
+    /// Timing the gap between successive hits only works when every hit is a beat; a
+    /// kick on 1, 2-and and 3 has no two equal gaps in a row, yet the bar still
+    /// repeats exactly. Autocorrelation sees that repetition. Scoring each candidate
+    /// at its multiples too rewards periods the whole bar agrees with.
+    private func estimateTempo() {
+        let count = envelopeFilled
+        guard count >= 450 else { return }
+        let start = (envelopeIndex - count + onsetEnvelope.count) % onsetEnvelope.count
+        var signal = (0..<count).map { min(4, onsetEnvelope[(start + $0) % onsetEnvelope.count]) }
+        let mean = vDSP.mean(signal)
+        vDSP.add(-mean, signal, result: &signal)
+        // A light blur tolerates the few milliseconds a hit can move between frames.
+        let sharp = signal
+        for i in 2..<(count - 2) {
+            signal[i] = sharp[i] * 0.4 + (sharp[i - 1] + sharp[i + 1]) * 0.2
+                + (sharp[i - 2] + sharp[i + 2]) * 0.1
         }
+
+        let maximumLag = min(420, count - 100)
+        var correlation = [Float](repeating: 0, count: maximumLag + 1)
+        signal.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for lag in 0...maximumLag {
+                var sum: Float = 0
+                vDSP_dotpr(base, 1, base + lag, 1, &sum, vDSP_Length(count - lag))
+                correlation[lag] = sum / Float(count - lag)
+            }
+        }
+        guard correlation[0] > 1e-6 else { return }
+        vDSP.multiply(1 / correlation[0], correlation, result: &correlation)
+
+        func correlationAt(_ lag: Float) -> Float {
+            let index = Int(lag)
+            guard index + 1 <= maximumLag else { return 0 }
+            return correlation[index] + (correlation[index + 1] - correlation[index]) * (lag - Float(index))
+        }
+        var bestScore: Float = -1
+        var bestLag: Float = 0
+        var lag: Float = 31                      // 194 BPM
+        while lag <= 100 {                       // 60 BPM
+            var score: Float = 0
+            var weight: Float = 0
+            for multiple in 1...4 where lag * Float(multiple) < Float(maximumLag) {
+                // Later multiples pin the period down more precisely than the first.
+                let w: Float = multiple == 1 ? 1 : (multiple == 3 ? 0.4 : 0.8)
+                score += correlationAt(lag * Float(multiple)) * w
+                weight += w
+            }
+            // People tap octave-ambiguous music near 120 BPM; lean the same way.
+            let octaves = log2(60 * Self.envelopeRate / lag / 120)
+            score = score / weight * exp(-0.5 * octaves * octaves / 0.8)
+            if score > bestScore { bestScore = score; bestLag = lag }
+            lag += 0.1
+        }
+
+        let candidate = bestLag / Self.envelopeRate
+        tempoTarget = min(1, max(0, (bestScore - 0.14) / 0.22))
+        guard tempoTarget > 0.4 else { return }
+        if beatPeriod <= 0 {
+            beatPeriod = candidate
+        } else if abs(candidate - beatPeriod) < beatPeriod * 0.05 {
+            beatPeriod += (candidate - beatPeriod) * 0.4
+            disagreements = 0
+        } else {
+            // One odd estimate during a fill shouldn't move the readout; a run should.
+            disagreements += 1
+            if disagreements >= 4 { beatPeriod = candidate; disagreements = 0 }
+        }
+    }
+
+    private func trackTempo(onset: Float, isSilent: Bool, dt: Float) {
+        if isSilent {
+            envelopeFilled = 0
+            tempoTarget = 0
+            beatPeriod = 0
+        } else {
+            recordOnsetEnvelope(onset, dt: dt)
+            timeSinceEstimate += dt
+            if timeSinceEstimate > 0.5 { timeSinceEstimate = 0; estimateTempo() }
+        }
+        tempoConfidence += (tempoTarget - tempoConfidence) * coefficient(tau: 1.0, dt: dt)
 
         guard beatPeriod > 0 else { return }
         tempoPhase += dt / beatPeriod
         // Nudge the phase toward the nearest whole beat when one actually lands, so
-        // shaders get a continuous tempo-locked value that never jumps.
-        if beatPulse > 0.98 {
-            let nearest = (tempoPhase).rounded()
-            tempoPhase += (nearest - tempoPhase) * 0.3
+        // shaders get a continuous tempo-locked value. Off-beat hits don't count.
+        if beatPulse == 1 {
+            let error = tempoPhase.rounded() - tempoPhase
+            if abs(error) < 0.22 { tempoPhase += error * 0.3 }
         }
     }
 
     // MARK: - Waveform
 
-    /// Aligns the scope to a rising zero crossing so the trace stops sliding sideways.
+    /// Picks the stretch of audio that best continues the trace already on screen.
+    ///
+    /// Triggering on the first zero crossing isn't enough for music: a chord crosses
+    /// zero many times per cycle, so each frame would lock onto a different one, and
+    /// smoothing between misaligned frames cancels the wave down to a flat line.
     private func buildWaveform(dt: Float,
                                left: UnsafeBufferPointer<Float>,
                                right: UnsafeBufferPointer<Float>) {
         let span = Self.waveformCount * 2
-        var origin = fftSize - span - 256
-        var searchIndex = origin
-        let limit = origin + 256
-        while searchIndex < limit - 1 {
-            if monoSamples[searchIndex] <= 0, monoSamples[searchIndex + 1] > 0 { origin = searchIndex; break }
-            searchIndex += 1
+        let newest = fftSize - span
+        // Far enough back to hold a whole cycle of a 47 Hz bass note.
+        let oldest = newest - 1024
+
+        func similarity(at origin: Int) -> Float {
+            var product: Float = 0
+            var energy: Float = 1e-9
+            for index in stride(from: 0, to: Self.waveformCount, by: 4) {
+                let sample = monoSamples[origin + index * 2]
+                product += sample * (waveformLeft[index] + waveformRight[index])
+                energy += sample * sample
+            }
+            return product / sqrt(energy)
         }
-        origin = max(0, min(fftSize - span, origin))
+        var origin = newest
+        var best = similarity(at: newest)
+        for candidate in stride(from: newest - 8, through: oldest, by: -8) {
+            let score = similarity(at: candidate)
+            if score > best { best = score; origin = candidate }
+        }
+        let coarse = origin
+        for candidate in max(oldest, coarse - 7)...min(newest, coarse + 7) {
+            let score = similarity(at: candidate)
+            if score > best { best = score; origin = candidate }
+        }
 
         var peak: Float = 1e-4
         for index in 0..<span { peak = max(peak, abs(monoSamples[origin + index])) }
-        let scale = min(6, 0.85 / peak) * min(1.4, 0.35 + levelEnv)
-        let smoothingWeight = coefficient(tau: 0.006 + 0.030 * smoothing, dt: dt)
+        // Turning the volume down shouldn't flatten the trace, but hiss shouldn't fill it.
+        let scale = 0.85 / peak * min(1, peak / 0.004) * min(1.4, 0.35 + levelEnv)
+        let smoothingWeight = coefficient(tau: 0.004 + 0.022 * smoothing, dt: dt)
 
         for index in 0..<Self.waveformCount {
             let offset = origin + index * 2
@@ -535,35 +732,39 @@ final class SpectrumAnalyzer {
     /// A frozen visualizer looks broken; a slowly drifting one looks like it is
     /// waiting. The values stay well below what real audio produces so there is no
     /// mistaking one for the other.
-    private func applyIdleAnimation(to frame: inout AudioFrame, dt: Float) {
+    private func applyIdleAnimation(to frame: inout AudioFrame, amount: Float, dt: Float) {
         idleTime += dt
         let t = idleTime
         let breathe = 0.5 + 0.5 * sin(t * 0.55)
         let slow = 0.5 + 0.5 * sin(t * 0.23 + 1.1)
+        func blend(_ value: inout Float, _ idle: Float) { value += (idle - value) * amount }
 
-        frame.level = 0.10 + 0.12 * breathe
-        frame.bass = 0.08 + 0.14 * slow
-        frame.mid = 0.07 + 0.10 * (0.5 + 0.5 * sin(t * 0.41 + 2.3))
-        frame.treble = 0.04 + 0.06 * (0.5 + 0.5 * sin(t * 0.67 + 4.1))
-        frame.beat = max(0, 0.35 * sin(t * 0.9)) * 0.5
-        frame.beatPhase = t * 0.35
-        frame.tempoPhase = t * 0.35
-        frame.stereoWidth = 0.3 + 0.2 * slow
-        frame.isIdle = true
+        blend(&frame.level, 0.10 + 0.12 * breathe)
+        blend(&frame.bass, 0.08 + 0.14 * slow)
+        blend(&frame.mid, 0.07 + 0.10 * (0.5 + 0.5 * sin(t * 0.41 + 2.3)))
+        blend(&frame.treble, 0.04 + 0.06 * (0.5 + 0.5 * sin(t * 0.67 + 4.1)))
+        blend(&frame.beat, max(0, 0.35 * sin(t * 0.9)) * 0.5)
+        blend(&frame.stereoWidth, 0.3 + 0.2 * slow)
+        // Advance the real phase counters rather than substituting others, so shaders
+        // that rotate by them never jump when the music comes back.
+        beatPhase += dt * 0.35 * amount
+        tempoPhase += dt * 0.35 * amount
+        frame.beatPhase = beatPhase
+        frame.tempoPhase = tempoPhase
 
         for index in 0..<frame.spectrum.count {
             let position = Float(index) / Float(frame.spectrum.count)
             let shape = exp(-position * 2.6) * (0.55 + 0.45 * sin(t * 0.7 + position * 9))
             let value = max(0, 0.26 * shape * (0.6 + 0.4 * breathe))
-            frame.spectrum[index] = value
-            frame.spectrumLeft[index] = value * (0.85 + 0.15 * sin(t * 0.5))
-            frame.spectrumRight[index] = value * (0.85 + 0.15 * cos(t * 0.5))
+            blend(&frame.spectrum[index], value)
+            blend(&frame.spectrumLeft[index], value * (0.85 + 0.15 * sin(t * 0.5)))
+            blend(&frame.spectrumRight[index], value * (0.85 + 0.15 * cos(t * 0.5)))
         }
         for index in 0..<frame.waveformLeft.count {
             let position = Float(index) / Float(frame.waveformLeft.count)
             let value = 0.16 * sin(position * .pi * 4 + t * 1.3) * (0.5 + 0.5 * breathe)
-            frame.waveformLeft[index] = value
-            frame.waveformRight[index] = value * 0.85 + 0.05 * sin(position * .pi * 6 - t)
+            blend(&frame.waveformLeft[index], value)
+            blend(&frame.waveformRight[index], value * 0.85 + 0.05 * sin(position * .pi * 6 - t))
         }
     }
 }

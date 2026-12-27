@@ -7,7 +7,7 @@ struct MetalView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: renderer.device)
-        // Half-float target + extended-linear colour space lets highlights run past
+        // Half-float target + extended-linear color space lets highlights run past
         // 1.0 into XDR headroom instead of clipping to white.
         view.colorPixelFormat = .rgba16Float
         view.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
@@ -23,10 +23,30 @@ struct MetalView: NSViewRepresentable {
             layer.wantsExtendedDynamicRangeContent = true
         }
         renderer.mtkView(view, drawableSizeWillChange: view.drawableSize)
+        context.coordinator.watch(view)
         return view
     }
 
     func updateNSView(_ view: MTKView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// Stops drawing while the window is minimised or completely covered.
+    final class Coordinator {
+        private var observer: NSObjectProtocol?
+
+        func watch(_ view: MTKView) {
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { [weak view] note in
+                    MainActor.assumeIsolated {
+                        guard let view, let window = view.window, note.object as? NSWindow === window else { return }
+                        view.isPaused = !window.occlusionState.contains(.visible)
+                    }
+                }
+        }
+
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    }
 }
 
 /// Creates the renderer once and surfaces a compile failure instead of crashing.

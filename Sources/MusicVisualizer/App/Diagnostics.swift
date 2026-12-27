@@ -40,7 +40,8 @@ enum Diagnostics {
 
         emit("")
         emit("  t     level   bass    mid     treble  width  beats  bpm   peak")
-        var beats: Float = 0
+        var beats = 0
+        var wasOnBeat = false
         var sawAudio = false
         let start = Date()
         var tick = 0
@@ -55,13 +56,14 @@ enum Diagnostics {
             let elapsed = tickTime.timeIntervalSince(previousTick)
             previousTick = tickTime
             let frame = analyzer.analyze(ring: tap.ring, deltaTime: Float(elapsed))
-            beats = frame.beatPhase
+            if frame.beat == 1, !wasOnBeat { beats += 1 }
+            wasOnBeat = frame.beat == 1
             if frame.level > 0.02 { sawAudio = true }
             tick += 1
             if tick % 18 == 0 {
                 let peak = frame.spectrum.enumerated().max { $0.element < $1.element }
                 let tempo = frame.tempoConfidence > 0.6 ? String(format: "%3.0f", frame.bpm) : "  —"
-                emit(String(format: "  %.1fs  %-7.3f %-7.3f %-7.3f %-7.3f %-6.2f %-6.0f %@   b%d",
+                emit(String(format: "  %.1fs  %-7.3f %-7.3f %-7.3f %-7.3f %-6.2f %-6d %@   b%d",
                             Date().timeIntervalSince(start), frame.level, frame.bass,
                             frame.mid, frame.treble, frame.stereoWidth, beats, tempo,
                             peak?.offset ?? 0))

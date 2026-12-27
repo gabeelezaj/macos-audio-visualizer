@@ -21,14 +21,14 @@ something.
 
 ## Visualizations
 
-Press `1`–`9`, `0`, `-`, or click the chips along the bottom. Switching dissolves
+Press `1`–`9`, `0`, `-`, `=`, `\`, or click the chips along the bottom. Switching dissolves
 between modes rather than cutting.
 
 | | Mode | What it does |
 |---|---|---|
 | 1 | **Aurora** | Luminous ribbons over a drifting nebula. Each rides its own slice of the spectrum, and the stereo image tilts them. |
 | 2 | **Spectrum** | Mirrored frequency bars — left channel above the centre line, right below. |
-| 3 | **Waveform** | Zero-crossing-triggered oscilloscope with chromatic fringing. |
+| 3 | **Waveform** | Oscilloscope that locks each frame onto the last, so the trace holds still. Chromatic fringing. |
 | 4 | **Bloom** | Radial spectrum flower with rays and beat shockwaves. |
 | 5 | **Tunnel** | Flight through a corridor; bass drives the speed. |
 | 6 | **Starfield** | Layered motes, each lit by its own frequency band. |
@@ -37,22 +37,24 @@ between modes rather than cutting.
 | 9 | **Waterfall** | Scrolling spectrogram — frequency up, time flowing right to left. |
 | 0 | **Kaleidoscope** | Six-fold mirrored shards of a tumbling noise field. |
 | - | **Vectorscope** | Left plotted against right, as a hardware scope draws it. Mono collapses to a vertical line; a wide mix opens out. |
+| = | **Flow** | 120,000 particles simulated on the GPU, streaming through a fluid-like current. Each is driven by its own frequency band. |
+| \ | **Ridges** | The last few seconds as a mountain range: every ridge is one instant's spectrum, carried back into the distance. |
 
-Six color palettes, and sliders for sensitivity, smoothing, trail length and color
-drift under the tuning button. Every setting carries a small `?` — hover it for an
-explanation of what the control actually does and when you'd want to move it. The
-controls stay put while you're reading one instead of auto-hiding mid-sentence.
+Six color palettes, plus one taken from the current **album cover** (Music or Spotify).
+The tuning button opens sliders for sensitivity, smoothing, trail length, glow and color
+drift. Every setting carries a small `?` — hover it for what the control does and when
+you'd want to move it.
 
 ## Keyboard
 
 | Key | Action |
 |---|---|
-| `1`–`9`, `0`, `-` | Pick a visualization |
+| `1`–`9`, `0`, `-`, `=`, `\` | Pick a visualization |
 | `←` `→` / `Space` | Previous / next visualization |
 | `C` | Next color palette |
 | `R` | Shuffle mode + palette |
 | `A` | Toggle auto-cycle |
-| `F` | Full screen |
+| `F` or `⌃⌘F` | Full screen |
 | `⌘Q` | Quit |
 
 Controls fade out after a few seconds of no mouse movement, and the cursor hides
@@ -60,20 +62,26 @@ with them.
 
 ## Other things it does
 
-- **Auto-cycle.** Pick an interval and it drifts to a different visualization on its
-  own, changing palette every third switch. Good for leaving on at a party.
-- **Tempo tracking.** Inter-onset intervals are folded by octaves into 60–190 BPM and
-  resolved with a median; the reading appears once the estimate is stable, and shaders
-  get a continuous tempo-locked phase for motion that stays on the beat between hits.
+- **Auto-cycle.** Pick an interval, or "each new song", and it drifts to a different
+  visualization on its own. Switches wait for a beat, and the palette changes every third.
+- **Song titles.** Title and artist appear briefly when a song starts in Music or Spotify.
+  Both apps broadcast this, so it needs no permission.
+- **Album colors.** Artwork isn't broadcast, so choosing the music-note swatch makes macOS
+  ask once whether the visualizer may control your player. Spotify covers are downloaded
+  from Spotify's image servers; that is the only network request the app makes.
+- **Tempo tracking.** Autocorrelates the last ten seconds of onsets, so syncopated drums
+  work as well as four-on-the-floor. The reading appears once it is confident.
 - **Stereo throughout.** Both channels are analysed separately. The top bar shows
   stereo width, the bars split by channel, and the vectorscope plots the field directly.
 - **Per-app capture.** The menu in the top right switches between the full system mix
   and a single app, so you can visualize Music while a video call runs on the same Mac.
+  Browser helper processes are grouped under the browser they belong to.
+- **Stays awake.** In full screen with music playing, the display won't dim or sleep.
 - **Idle drift.** With nothing playing the scene keeps breathing gently instead of
   freezing, which otherwise looks like a crash.
-- **Render scale.** Above roughly 4K the visualization renders below native and
-  upscales on present. `Auto` picks by display size; `Full`/`Balanced`/`Performance`
-  override it.
+- **Render scale.** `Auto` measures GPU time and lowers the resolution only when a mode
+  can't keep up with the display; `Full`/`Balanced`/`Performance` fix it. The tuning row
+  shows the frame rate and the resolution in use.
 
 ## How it works
 
@@ -82,29 +90,38 @@ Core Audio process tap ─→ private aggregate device ─→ IO proc (real-time
                                                           │
                                           lock-guarded stereo ring buffer
                                                           │
-   Hann window → 4096-pt FFT per channel → magnitude → pink-noise tilt
-   → 128 log-spaced bands → auto gain → fast-attack/slow-release envelopes
-   → spectral-flux onset detection → octave-folded tempo estimate
+   Hann window → FFTs per channel (4096-pt for bass, 1024-pt for treble)
+   → pink-noise tilt → 128 log-spaced bands → auto gain → fast-attack/slow-release
+   envelopes → spectral-flux onset detection → autocorrelation tempo estimate
                                                           │
               spectrum / waveform / spectrogram textures, uniforms
                                                           │
-      Metal: fragment shader per mode (plus point geometry for the vectorscope)
-      → crossfade → feedback trails → hue-preserving tone map → extended-linear
+      Metal: fragment shader per mode (plus points for the vectorscope, and a compute
+      simulation for Flow) → crossfade → feedback trails → glow → hue-preserving tone
+      map → extended-linear
       framebuffer (XDR headroom on capable displays)
 ```
 
 Some details worth knowing:
 
-- **Every envelope is a time constant, not a per-frame coefficient.** The visuals
-  behave identically at 60 Hz and on a 120 Hz ProMotion display.
+- **Everything advances by elapsed time.** Envelopes, trails, the waterfall and the
+  ridges run at the same speed on 60 Hz and 120 Hz displays. Bass-driven motion is
+  integrated rather than computed as time × bass, which would lurch further with every
+  kick the longer the app stayed open.
+- **Two window lengths.** Bass needs a long FFT window to tell notes apart, but a long
+  window smears a hi-hat. Treble is read from one a quarter as long, and the two are
+  crossfaded above 900 Hz.
 - **Beats come from spectral flux**, not raw energy. Flux only counts frequency bins
-  that grew, so a kick still registers under a sustained bass note. Measured 80–99%
-  accuracy across four-on-the-floor, rock, sparse acoustic and deliberately-buried-kick
-  test signals at both 60 and 120 Hz, with tempo correct to ±1 BPM in all eight.
+  that grew, so a kick still registers under a sustained bass note. On synthetic test
+  patterns it finds 95–100% of kicks with a median delay of 10–23 ms.
+- **Tempo has limits.** On those patterns it reads within 1 BPM at 76, 96, 120 and 128,
+  shows 174 at half speed (87), and gets a 140 BPM waltz with one kick per bar wrong (93).
 - **Auto gain** chases the loudest band up quickly and drifts down over ~2.5 s, so a
   quiet acoustic track fills the screen as well as a loud master does.
 - **Bands are blurred across neighbours** before they reach the GPU. FFT bin jitter
   otherwise shows up as a hard zigzag anywhere frequency is mapped across space.
+- **HDR lifts only highlights.** Midtones stay where they are, so turning it on makes
+  lights brighter rather than the whole screen.
 - **Tone mapping preserves hue.** Per-channel ACES pulls every bright pixel toward
   white, which ruins neon; this maps the peak channel and keeps the color ratio.
 - **Starting the tap happens off the main thread.** `AudioHardwareCreateProcessTap`
@@ -117,15 +134,18 @@ Some details worth knowing:
 MusicVisualizer.app/Contents/MacOS/MusicVisualizer --diagnose
 ```
 
-There is also a `--snapshot <directory>` mode that renders the controls and every
-help explanation to PNGs, so interface changes can be reviewed without launching a
-window. It hosts the view in an offscreen window and asks AppKit to cache its
-display — SwiftUI's `ImageRenderer` draws sliders, pickers and `.ultraThinMaterial`
-as placeholder artwork, which is most of this interface.
-
 Starts the tap headless, samples for ten seconds and reports the device route,
 callback count, levels, stereo width, beat count and tempo. Useful for confirming
 permissions. Output is flushed line by line, so it stays useful if something hangs.
+
+Two more modes work without opening a window or touching your settings:
+
+- `--render <directory>` feeds synthetic music through every visualization, writes a PNG
+  of each with its GPU time at 4K, and checks settings persistence, cover-color extraction
+  and the auto-quality logic. It exits non-zero if a check fails.
+- `--snapshot <directory>` renders the controls and every help explanation to PNGs. It
+  uses an offscreen window because SwiftUI's `ImageRenderer` draws sliders, pickers and
+  `.ultraThinMaterial` as placeholder artwork, which is most of this interface.
 
 Three things that look like bugs but aren't:
 
@@ -134,8 +154,8 @@ Three things that look like bugs but aren't:
 - **Callbacks arriving full of bit-exact zeros.** macOS does not fail tap creation
   when the audio-recording grant is missing — it silently feeds silence. The app
   detects this (silence while another app is demonstrably playing) and says so.
-- **A stalled tap after something crashed.** A process holding a tap open can block
-  the next one from starting. Quit the stray process and it clears.
+- **A stalled tap after something crashed.** Seen once, and it cleared after quitting
+  stray copies of the app; probably a process still holding a tap open.
 
 Note that running the binary from a terminal attributes the permission to the
 *terminal*, not to Music Visualizer. Launch the `.app` to test the real grant.

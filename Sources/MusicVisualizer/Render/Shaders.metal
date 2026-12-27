@@ -24,7 +24,7 @@ struct Uniforms {
     float idle;            // 1 while the idle animation is driving things
     float spectrogramCursor;
     float tempoConfidence;
-    float pad0;
+    float travel;          // distance flown: bass-driven speed, integrated over time
     float pad1;
     float4 palette[4];
 };
@@ -254,8 +254,8 @@ fragment float4 waveform_fragment(VertexOut in [[stage_in]],
                                   texture2d<float> wave [[texture(1)]],
                                 texture2d<float> history [[texture(2)]]) {
     float2 uv = in.uv;
-    float amplitude = 0.16 + u.level * 0.22;
-    float thickness = 0.0030 + 0.005 * u.level + u.beat * 0.003;
+    float amplitude = 0.24 + u.level * 0.20;
+    float thickness = 0.0020 + 0.0030 * u.level + u.beat * 0.0020;
 
     float3 color = float3(0.0);
     // Three copies pulled apart in colour and position — a scope with fringing.
@@ -345,8 +345,7 @@ fragment float4 tunnel_fragment(VertexOut in [[stage_in]],
     // Mirrored so the band lookup has no seam along the branch cut.
     float mirrored = abs(fract(angle / (2.0 * M_PI_F) + 0.5) * 2.0 - 1.0);
 
-    float speed = u.time * (0.35 + u.bass * 0.85) + u.beatPhase * 0.05;
-    float depth = 0.30 / r + speed;
+    float depth = 0.30 / r + u.travel * 0.85 + u.beatPhase * 0.05;
 
     float band = spectrumSmooth(spectrum, mirrored, 0.012);
 
@@ -387,7 +386,7 @@ fragment float4 particles_fragment(VertexOut in [[stage_in]],
     for (int layer = 0; layer < 3; ++layer) {
         float depth = 1.0 + float(layer) * 0.85;
         float scale = 6.0 * depth;
-        float drift = u.time * (0.06 + 0.05 * float(layer)) * (0.5 + u.bass * 1.4);
+        float drift = u.travel * 1.4 * (0.06 + 0.05 * float(layer));
 
         // Beat nudges every mote outward from the centre.
         float2 q = p * (1.0 - u.beat * 0.10 / depth);
@@ -414,7 +413,9 @@ fragment float4 particles_fragment(VertexOut in [[stage_in]],
                 float hero = step(0.90, hash21(id + 3.7));
                 float brightness = band * band * twinkle * (1.0 / depth) * (1.0 + hero * 1.6);
                 float radius = 0.016 + brightness * 0.055 + u.beat * 0.008;
-                float mote = radius / (d * d + radius * 0.35);
+                // Only the 3x3 cells around a pixel are searched, so a halo must reach
+                // zero within one cell or it is cut off along the grid lines.
+                float mote = radius / (d * d + radius * 0.35) * smoothstep(1.0, 0.35, d);
                 color += paletteColor(0.10 + rnd.x * 0.62, u) * mote * brightness * 0.55;
             }
         }
@@ -492,7 +493,7 @@ fragment float4 grid_fragment(VertexOut in [[stage_in]],
         float depth = horizon - uv.y;
         float z = 0.16 / max(depth, 1e-3);
         float x = p.x * z;
-        float roll = u.time * (0.55 + u.bass * 1.2);
+        float roll = u.travel * 1.2;
 
         // fwidth-aware lines: distant rows fade out rather than shimmer.
         float rows = gridLine(z - roll, 0.02);
@@ -560,10 +561,16 @@ fragment float4 spectrogram_fragment(VertexOut in [[stage_in]],
     // edge — which is faded out below, hiding the seam.
     float age = 1.0 - uv.x;
     float row = u.spectrogramCursor - age;
-    float value = history.sample(historySampler, float2(uv.y, row)).r;
+    float2 stereo = history.sample(historySampler, float2(uv.y, row)).rg;
+    float value = (stereo.x + stereo.y) * 0.5;
 
-    float shaped = pow(saturate(value), 0.80);
-    float3 color = paletteColor(0.06 + shaped * 0.62, u) * shaped * (0.55 + shaped * 1.15);
+    // Louder must always mean brighter, so this climbs the palette once from its dark
+    // end to its pale end instead of going through the wrapping lookup.
+    float shaped = pow(saturate(value), 1.7);
+    float climb = shaped * 2.999;
+    int stop = int(climb);
+    float3 color = mix(u.palette[stop].rgb, u.palette[stop + 1].rgb, climb - float(stop))
+                 * (0.10 + shaped * 1.05);
 
     // Quiet cells shouldn't be pure black or the plot loses its shape.
     color += u.palette[0].rgb * 0.16;
@@ -604,9 +611,10 @@ fragment float4 kaleidoscope_fragment(VertexOut in [[stage_in]],
     // Sampling centred on the origin makes every feature radially symmetric, which
     // collapses the whole effect into concentric rings; the offset is what turns it
     // into tumbling shards of glass.
-    float2 field = q * 2.9 + float2(sin(u.time * 0.13) * 1.6 + 3.0,
-                                    cos(u.time * 0.11) * 1.6 + 5.0);
-    field /= 1.0 + u.bass * 0.22 + u.beat * 0.08;
+    // Bass zooms the pattern about its own centre, not the offset, which would shove
+    // the whole field sideways on every kick.
+    float2 field = q * 2.9 / (1.0 + u.bass * 0.22 + u.beat * 0.08)
+                 + float2(sin(u.time * 0.13) * 1.6 + 3.0, cos(u.time * 0.11) * 1.6 + 5.0);
 
     float base = fbm(field * 1.6, 4);
     float warped = fbm(field * 2.7 + base * 1.8 + float2(u.time * 0.05, -u.time * 0.03), 4);
@@ -689,13 +697,13 @@ vertex PointOut stereo_point_vertex(uint vid [[vertex_id]],
 
     PointOut out;
     out.position = float4(world.x / (u.aspect * 0.5), world.y * 2.0, 0.0, 1.0);
-    out.pointSize = max(2.0, u.resolution.y * 0.0050 * (0.7 + u.level * 0.8));
+    out.pointSize = max(3.0, u.resolution.y * 0.0062 * (0.7 + u.level * 0.8));
 
     float amplitude = saturate(length(midSide));
     float3 tint = paletteColor(0.15 + t * 0.45 + amplitude * 0.2, u);
     // Newer samples burn brighter, giving the trace a visible head.
     float recency = 0.35 + 0.65 * t;
-    out.color = float4(tint, recency * (0.18 + amplitude * 0.80) * (0.5 + u.beat * 0.5));
+    out.color = float4(tint, recency * (0.9 + amplitude * 1.6) * (0.8 + u.beat * 0.6));
     return out;
 }
 
@@ -707,14 +715,209 @@ fragment float4 stereo_point_fragment(PointOut in [[stage_in]],
     return float4(in.color.rgb * falloff * in.color.a, 1.0);
 }
 
+// ==================================================================== 12. FLOW
+// Backdrop for the particle simulation: a faint current the motes swim through.
+fragment float4 flow_fragment(VertexOut in [[stage_in]],
+                              constant Uniforms &u [[buffer(0)]],
+                              texture2d<float> spectrum [[texture(0)]],
+                              texture2d<float> wave [[texture(1)]],
+                              texture2d<float> history [[texture(2)]]) {
+    float2 p = centred(in.uv, u);
+    float haze = fbm(p * 1.8 + float2(u.time * 0.02, -u.time * 0.03), 4);
+    float3 color = u.palette[0].rgb * (0.05 + 0.08 * haze);
+    color += paletteColor(0.35 + haze * 0.3, u) * haze * haze * haze * (0.05 + u.level * 0.14);
+    color += paletteColor(0.55, u) * exp(-length(p) * 5.0) * u.beat * 0.07;
+    color *= 1.0 - 0.5 * smoothstep(0.40, 1.05, length(p));
+    return float4(color, 1.0);
+}
+
+struct Particle {
+    float2 position;    // centred, aspect-corrected: y in -0.5...0.5
+    float2 velocity;
+    float life;         // seconds left
+    float span;         // seconds it was born with
+    float band;         // which slice of the spectrum drives it
+    float energy;       // smoothed level of that slice
+};
+
+static inline float flowPotential(float2 p, float t) {
+    return valueNoise(p + float2(t, -t * 0.7)) + 0.5 * valueNoise(p * 2.1 + float2(-t * 1.3, t) + 19.0);
+}
+
+/// Where a mote sits in the field. The kernel and the vertex stage must agree.
+static inline float2 flowPoint(float2 position, float band) { return position * 2.4 + band * 1.4; }
+static inline float flowTime(constant Uniforms &u) { return u.time * 0.07 + u.travel * 0.03; }
+
+kernel void flow_update(device Particle *particles [[buffer(1)]],
+                        constant Uniforms &u [[buffer(0)]],
+                        texture2d<float> spectrum [[texture(0)]],
+                        uint id [[thread_position_in_grid]]) {
+    Particle q = particles[id];
+    float dt = min(u.dt, 1.0 / 30.0);
+    q.life -= dt;
+
+    float2 limit = float2(u.aspect * 0.5, 0.5) + 0.06;
+    if (q.life <= 0.0 || any(abs(q.position) > limit)) {
+        float2 seed = float2(float(id % 4096u), float(id / 4096u)) + fract(u.time * 0.37) * 61.0;
+        float2 a = hash22(seed + 1.7);
+        float2 b = hash22(seed + 47.3);
+        q.position = (a - 0.5) * float2(u.aspect, 1.0) * 1.04;
+        q.velocity = float2(0.0);
+        q.span = 1.6 + b.x * 4.0;
+        // A freshly zeroed buffer spawns everything at once; stagger the first deaths.
+        q.life = q.span * (q.band == 0.0 ? hash21(seed + 9.1) : 1.0);
+        q.band = 0.02 + 0.93 * b.y;
+        q.energy = 0.0;
+    }
+
+    float target = spectrumAt(spectrum, q.band);
+    q.energy += (target - q.energy) * (1.0 - exp(-dt * (target > q.energy ? 26.0 : 5.0)));
+
+    // The curl of a noise field has no sources or sinks, so motes stream and eddy
+    // like a fluid instead of piling up. Bands sit at different depths in the field.
+    float2 s = flowPoint(q.position, q.band);
+    float t = flowTime(u);
+    const float e = 0.02;
+    float dx = flowPotential(s + float2(e, 0.0), t) - flowPotential(s - float2(e, 0.0), t);
+    float dy = flowPotential(s + float2(0.0, e), t) - flowPotential(s - float2(0.0, e), t);
+    float2 curl = float2(dy, -dx) / (2.0 * e);
+
+    float r = length(q.position) + 1e-3;
+    float2 outward = q.position / r;
+    float2 wanted = curl * (0.035 + q.energy * 0.22 + u.bass * 0.05);
+    wanted += float2(-outward.y, outward.x) * (0.012 + u.mid * 0.05) * smoothstep(0.0, 0.25, r);
+    wanted += outward * u.beat * 0.34 * exp(-r * 2.6);
+
+    q.velocity += (wanted - q.velocity) * (1.0 - exp(-dt * 6.0));
+    q.position += q.velocity * dt;
+    particles[id] = q;
+}
+
+struct FlowOut {
+    float4 position [[position]];
+    float pointSize [[point_size]];
+    float3 color [[flat]];
+};
+
+vertex FlowOut flow_vertex(uint id [[vertex_id]],
+                           const device Particle *particles [[buffer(1)]],
+                           constant Uniforms &u [[buffer(0)]]) {
+    Particle q = particles[id];
+    float age = q.span - q.life;
+    float fade = smoothstep(0.0, 0.35, age) * smoothstep(0.0, 0.6, q.life);
+    float speed = length(q.velocity);
+    float heat = saturate(speed * 2.6);
+
+    FlowOut out;
+    out.position = float4(q.position.x / (u.aspect * 0.5), q.position.y * 2.0, 0.0, 1.0);
+    float size = u.resolution.y * (0.0018 + 0.0018 * q.energy);
+    out.pointSize = max(1.0, size);
+    // Sprites can't shrink below a pixel, so at low resolutions dim them instead.
+    float coverage = min(1.0, size * size);
+    float3 tint = mix(paletteColor(0.14 + q.band * 0.50, u), float3(1.0), heat * heat * 0.35);
+    // Motes travel along contours of the potential, so lighting some contours more than
+    // others draws them out into silky filaments with dark water between.
+    float contour = abs(fract(flowPotential(flowPoint(q.position, q.band), flowTime(u)) * 3.0) - 0.5) * 2.0;
+    float filament = 0.10 + 1.9 * contour * contour * contour;
+    out.color = tint * fade * coverage * filament
+              * (0.10 + q.energy * q.energy * 1.9 + heat * 0.9 + u.beat * 0.10);
+    return out;
+}
+
+fragment float4 flow_point_fragment(FlowOut in [[stage_in]],
+                                    float2 coordinate [[point_coord]]) {
+    float d = length(coordinate - 0.5) * 2.0;
+    return float4(in.color * smoothstep(1.0, 0.2, d), 1.0);
+}
+
+// ================================================================== 13. RIDGES
+// The last few seconds as a mountain range: each ridge is one instant's spectrum,
+// born at the front and carried back. Left channel left of centre, right to the right.
+fragment float4 ridges_fragment(VertexOut in [[stage_in]],
+                                constant Uniforms &u [[buffer(0)]],
+                                texture2d<float> spectrum [[texture(0)]],
+                                texture2d<float> wave [[texture(1)]],
+                                texture2d<float> history [[texture(2)]]) {
+    const int ridgeCount = 40;
+    const float rowsPerRidge = 8.0;             // must divide the row count evenly
+    float rowCount = float(history.get_height());
+    float2 uv = in.uv;
+    float x = (uv.x - 0.5) * 2.0;
+
+    float3 color = u.palette[0].rgb * mix(0.10, 0.34, smoothstep(0.2, 1.0, uv.y));
+    color += paletteColor(0.42, u) * exp(-abs(uv.y - 0.80) * 9.0) * exp(-x * x * 2.0)
+           * (0.05 + u.bass * 0.16 + u.beat * 0.10);
+
+    // Ridges are pinned to the instant they were captured, so they glide backwards
+    // smoothly; only their depth changes.
+    float phase = fract(u.spectrogramCursor * rowCount / rowsPerRidge);
+    float pixel = 1.0 / u.resolution.y;
+
+    // Front to back: the first ridge that covers this pixel hides everything behind it.
+    for (int i = 0; i < ridgeCount; ++i) {
+        float order = float(i) + phase;
+        float a = order / float(ridgeCount);
+        float base = 0.07 + 0.70 * (1.0 - exp(-a * 1.7)) / (1.0 - exp(-1.7));
+        float across = x / mix(0.98, 0.60, a);
+        float reach = abs(across);
+        if (reach > 1.0) { continue; }
+
+        float row = u.spectrogramCursor - order * rowsPerRidge / rowCount;
+        float envelope = 1.0 - smoothstep(0.62, 1.0, reach);
+        float height = mix(0.27, 0.10, a);
+        const float e = 0.004;
+        float2 here = history.sample(historySampler, float2(reach * 0.92, row)).rg;
+        float2 next = history.sample(historySampler, float2((reach + e) * 0.92, row)).rg;
+        // Meet at the average in the middle so the two channels join without a step.
+        float side = 0.5 + 0.5 * smoothstep(0.0, 0.10, reach);
+        float v0 = across < 0.0 ? mix(here.y, here.x, side) : mix(here.x, here.y, side);
+        float v1 = across < 0.0 ? mix(next.y, next.x, side) : mix(next.x, next.y, side);
+        v0 = v0 * sqrt(max(v0, 0.0)) * envelope * height;
+        v1 = v1 * sqrt(max(v1, 0.0)) * envelope * height;
+
+        float crest = base + v0;
+        float slope = (v1 - v0) / (e * mix(0.98, 0.60, a) * 0.5 * u.aspect);
+        float drop = uv.y - crest;
+        float distance = drop / sqrt(1.0 + slope * slope);
+        // New ridges fade in at the front, old ones into the distance.
+        float presence = smoothstep(0.0, 1.0, order) * (1.0 - a * a) * smoothstep(1.0, 0.86, reach);
+        float lift = saturate(v0 / height);
+
+        float3 tint = paletteColor(0.16 + a * 0.42 + lift * 0.16, u);
+        float width = pixel * mix(1.9, 1.1, a);
+        float line = smoothstep(width * 1.6, width * 0.4, abs(distance));
+        // Under a steep face the slope-corrected distance stays small a long way down;
+        // the plain vertical one stops the halo from streaking.
+        float halo = exp(-abs(distance) / (pixel * 7.0) - abs(drop) * 45.0) * 0.22;
+        float3 ink = tint * (line * (0.55 + lift * 1.7) + halo * (0.4 + lift * 1.6)) * presence;
+
+        if (distance < 0.0) {
+            float3 body = u.palette[0].rgb * 0.05
+                        + tint * lift * exp(distance * 16.0) * 0.16 * presence;
+            // While a new ridge fades in, let what's behind it show through.
+            float solid = smoothstep(0.0, 1.0, order);
+            color = mix(color, body, solid) + ink;
+            if (solid > 0.999) { break; }
+        } else {
+            color += ink;
+        }
+    }
+
+    color *= 1.0 - 0.35 * smoothstep(0.55, 1.1, length(centred(uv, u)));
+    return float4(color, 1.0);
+}
+
 // ================================================================= composite
+// Must match CompositeUniforms in Renderer.swift (8 floats).
 struct CompositeUniforms {
-    float trail;
+    float decay;        // share of the previous frame kept, already scaled to dt
+    float zoom;         // how far the history grows this frame, likewise
     float edrScale;
     float time;
     float grain;
-    float transition;   // 0 = incoming scene only, 1 = outgoing scene only
-    float3 pad;
+    float transition;   // 0 = outgoing scene only, 1 = incoming scene only
+    float glow;
+    float pad;
 };
 
 fragment float4 trail_fragment(VertexOut in [[stage_in]],
@@ -725,15 +928,51 @@ fragment float4 trail_fragment(VertexOut in [[stage_in]],
     float2 flipped = float2(in.uv.x, 1.0 - in.uv.y);
     float3 incoming = scene.sample(linearSampler, flipped).rgb;
     float3 leaving = outgoing.sample(linearSampler, flipped).rgb;
-    // `transition` runs 0 -> 1 as a newly selected mode takes over.
     float3 current = mix(leaving, incoming, c.transition);
     // Zoom the history a hair so trails bloom outward instead of smearing in place.
-    float2 warped = (in.uv - 0.5) * (1.0 - 0.004 * c.trail) + 0.5;
+    float2 warped = (in.uv - 0.5) * (1.0 - c.zoom) + 0.5;
     float3 previous = history.sample(linearSampler, float2(warped.x, 1.0 - warped.y)).rgb;
-    // trail 0 -> no history at all; 1 -> very long, film-like smear.
-    float decay = pow(max(c.trail, 0.0), 0.6) * 0.95;
-    float3 result = max(current, previous * decay);
-    return float4(result, 1.0);
+    return float4(max(current, previous * c.decay), 1.0);
+}
+
+/// Carries the trails across a change of render size.
+fragment float4 copy_fragment(VertexOut in [[stage_in]], texture2d<float> source [[texture(0)]]) {
+    return float4(source.sample(linearSampler, float2(in.uv.x, 1.0 - in.uv.y)).rgb, 1.0);
+}
+
+// Glow: shrink the picture repeatedly, then add each size back into the one above.
+fragment float4 bloom_down_fragment(VertexOut in [[stage_in]],
+                                    constant float &threshold [[buffer(0)]],
+                                    texture2d<float> source [[texture(0)]]) {
+    float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
+    float2 texel = 1.0 / float2(source.get_width(), source.get_height());
+    float3 sum = source.sample(linearSampler, uv).rgb * 4.0;
+    sum += source.sample(linearSampler, uv + texel * float2(-1.0, -1.0)).rgb;
+    sum += source.sample(linearSampler, uv + texel * float2( 1.0, -1.0)).rgb;
+    sum += source.sample(linearSampler, uv + texel * float2(-1.0,  1.0)).rgb;
+    sum += source.sample(linearSampler, uv + texel * float2( 1.0,  1.0)).rgb;
+    sum /= 8.0;
+    if (threshold > 0.0) {
+        // Only light sources glow; letting midtones through just fogs the picture.
+        float peak = max(max(sum.r, sum.g), sum.b);
+        sum *= smoothstep(threshold * 0.5, threshold * 2.0, peak);
+        sum /= 1.0 + max(0.0, peak - 2.0) * 0.5;       // tame single-pixel fireflies
+    }
+    return float4(sum, 1.0);
+}
+
+fragment float4 bloom_up_fragment(VertexOut in [[stage_in]], texture2d<float> source [[texture(0)]]) {
+    float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
+    float2 texel = 1.0 / float2(source.get_width(), source.get_height());
+    float3 sum = source.sample(linearSampler, uv).rgb * 4.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) { continue; }
+            float weight = (x == 0 || y == 0) ? 2.0 : 1.0;
+            sum += source.sample(linearSampler, uv + texel * float2(float(x), float(y))).rgb * weight;
+        }
+    }
+    return float4(sum / 16.0, 1.0);
 }
 
 /// Hue-preserving tone map.
@@ -753,9 +992,11 @@ static inline float3 tonemap(float3 color) {
 
 fragment float4 present_fragment(VertexOut in [[stage_in]],
                                  constant CompositeUniforms &c [[buffer(0)]],
-                                 texture2d<float> scene [[texture(0)]]) {
+                                 texture2d<float> scene [[texture(0)]],
+                                 texture2d<float> bloom [[texture(1)]]) {
     float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
     float3 color = scene.sample(linearSampler, uv).rgb;
+    if (c.glow > 0.001) { color += bloom.sample(linearSampler, uv).rgb * c.glow; }
 
     color = tonemap(color * 1.08);
 
@@ -763,7 +1004,11 @@ fragment float4 present_fragment(VertexOut in [[stage_in]],
     float grain = (hash21(in.uv * 1024.0 + fract(c.time) * 37.0) - 0.5) * c.grain;
     color = saturate(color + grain);
 
-    // The framebuffer is extended-linear: undo sRGB, then push into XDR headroom.
-    float3 linearColor = pow(color, float3(2.2)) * c.edrScale;
-    return float4(linearColor, 1.0);
+    // The framebuffer is extended-linear, so undo sRGB. Only the brightest parts are
+    // pushed into the display's headroom: scaling everything would just be a
+    // brightness knob, while this keeps the picture and lets the lights be lights.
+    float3 linearColor = pow(color, float3(2.2));
+    float peak = max(max(color.r, color.g), color.b);
+    float highlight = smoothstep(0.62, 1.0, peak);
+    return float4(linearColor * mix(1.0, c.edrScale, highlight * highlight), 1.0);
 }

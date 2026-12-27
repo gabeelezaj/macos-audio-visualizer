@@ -12,7 +12,7 @@ final class VisualizerApplication: NSApplication {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown,
-           !event.modifierFlags.contains(.command),
+           event.modifierFlags.isDisjoint(with: [.command, .control, .option]),
            !(keyWindow?.firstResponder is NSTextView),
            let keyHandler,
            keyHandler(event) {
@@ -23,7 +23,7 @@ final class VisualizerApplication: NSApplication {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let engine = VisualizerEngine()
     private var window: NSWindow!
 
@@ -52,13 +52,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "Music Visualizer"
-        window.contentView = NSHostingView(rootView: content)
+        window.isReleasedWhenClosed = false        // ARC owns it; AppKit must not free it too
+        window.delegate = self
+        let hosting = NSHostingView(rootView: content)
+        // The window sets its own limits. By default SwiftUI re-measures the whole
+        // interface for them on every update, which the level meter makes constant.
+        hosting.sizingOptions = []
+        window.contentView = hosting
         window.minSize = NSSize(width: 720, height: 460)
         window.center()
         window.setFrameAutosaveName("MainWindow")
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.makeKeyAndOrderFront(nil)
     }
+
+    func windowDidEnterFullScreen(_ notification: Notification) { engine.isFullScreen = true }
+    func windowDidExitFullScreen(_ notification: Notification) { engine.isFullScreen = false }
 
     // MARK: - Keyboard
 
@@ -71,11 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default: break
         }
 
-        guard let characters = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        // 1–9 then 0 and - reach all eleven visualizations.
-        if let index = "1234567890-".firstIndex(of: Character(characters))?.utf16Offset(in: "1234567890-"),
-           characters.count == 1,
-           let mode = VisualMode(rawValue: index) {
+        // A dead key arrives as an empty string, so check before treating it as a character.
+        guard let characters = event.charactersIgnoringModifiers?.lowercased(),
+              characters.count == 1, let key = characters.first else { return false }
+        if let index = VisualMode.shortcuts.firstIndex(of: key), let mode = VisualMode(rawValue: index) {
             engine.mode = mode
             return true
         }
@@ -108,10 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        let shortcuts = Array("1234567890-")
-        for (index, mode) in VisualMode.allCases.enumerated() {
-            let key = index < shortcuts.count ? String(shortcuts[index]) : ""
-            let item = NSMenuItem(title: mode.title, action: #selector(selectMode(_:)), keyEquivalent: key)
+        for mode in VisualMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectMode(_:)), keyEquivalent: mode.shortcut)
             item.keyEquivalentModifierMask = [.command]
             item.tag = mode.rawValue
             item.target = self
@@ -128,10 +134,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             viewMenu.addItem(item)
         }
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Enter Full Screen",
-                         action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "\u{0D}")
+        let fullScreen = viewMenu.addItem(withTitle: "Enter Full Screen",
+                                          action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+        NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
     }
@@ -150,6 +166,13 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"),
    CommandLine.arguments.count > flag + 1 {
     let directory = CommandLine.arguments[flag + 1]
     MainActor.assumeIsolated { Snapshot.run(directory: directory) }
+}
+
+// Offscreen render of every visualization, plus checks on the logic behind them.
+if let flag = CommandLine.arguments.firstIndex(of: "--render"),
+   CommandLine.arguments.count > flag + 1 {
+    let directory = CommandLine.arguments[flag + 1]
+    MainActor.assumeIsolated { RenderCheck.run(directory: directory) }
 }
 
 // Headless capture check, used to verify permissions and the audio path.

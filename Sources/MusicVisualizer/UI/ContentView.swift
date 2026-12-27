@@ -5,9 +5,14 @@ struct ContentView: View {
     @StateObject private var host = RenderHost()
     @State private var controlsVisible = true
     @State private var hideWorkItem: DispatchWorkItem?
-    /// Number of help markers currently hovered. Reading a tooltip involves holding
-    /// the pointer still, which is exactly what the auto-hide timer waits for.
-    @State private var helpHovers = 0
+    /// The help marker being hovered. Reading one means holding the pointer still,
+    /// which is exactly what the auto-hide timer waits for.
+    @State private var activeHelp: ActiveHelp?
+
+    init(engine: VisualizerEngine, activeHelp: ActiveHelp? = nil) {
+        self.engine = engine
+        _activeHelp = State(initialValue: activeHelp)
+    }
 
     var body: some View {
         ZStack {
@@ -21,22 +26,17 @@ struct ContentView: View {
                 FailureView(title: "Can't start the renderer", message: error)
             }
 
+            SongTitle(track: engine.announcedTrack, raised: controlsVisible)
             overlay
         }
         .background(WindowAccessor())
+        .helpBubbles(active: $activeHelp)
         .onContinuousHover { phase in
             if case .active = phase { revealControls() }
         }
         .onAppear { revealControls() }
-        .environment(\.onHelpHover) { hovering in
-            helpHovers = max(0, helpHovers + (hovering ? 1 : -1))
-            if helpHovers > 0 {
-                hideWorkItem?.cancel()
-                controlsVisible = true
-            } else {
-                revealControls()
-            }
-        }
+        .onChange(of: activeHelp?.id) { revealControls() }
+        .onChange(of: controlsVisible) { engine.controlsVisible = controlsVisible }
         .preferredColorScheme(.dark)
     }
 
@@ -51,7 +51,7 @@ struct ContentView: View {
             Spacer(minLength: 0)
 
             if engine.status == .starting {
-                ConnectingHint()
+                DelayedConnectingHint()
                 Spacer(minLength: 0)
             } else if engine.status == .needsPermission {
                 PermissionCard(engine: engine)
@@ -79,7 +79,7 @@ struct ContentView: View {
     private func revealControls() {
         if !controlsVisible { controlsVisible = true }
         hideWorkItem?.cancel()
-        guard helpHovers == 0 else { return }
+        guard activeHelp == nil else { return }
         let item = DispatchWorkItem {
             controlsVisible = false
             NSCursor.setHiddenUntilMouseMoves(true)
@@ -104,24 +104,12 @@ private struct TopBar: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if engine.bpm > 0 {
-                HStack(spacing: 3) {
-                    TempoBadge(bpm: engine.bpm)
-                    HelpTip(text: HelpText.tempo, edge: .bottom)
-                }
-                .transition(.opacity)
-            }
-            HStack(spacing: 3) {
-                StereoBadge(width: engine.stereoWidth)
-                HelpTip(text: HelpText.stereoWidth, edge: .bottom)
-            }
-            LevelMeter(level: engine.meterLevel)
+            LiveBadges(readings: engine.readings)
             HStack(spacing: 3) {
                 sourceMenu
-                HelpTip(text: HelpText.source, edge: .bottom)
+                HelpTip(text: HelpText.source)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: engine.bpm > 0)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -157,6 +145,29 @@ private struct TopBar: View {
     }
 }
 
+/// Everything in the top bar that moves with the music.
+private struct LiveBadges: View {
+    @ObservedObject var readings: LiveReadings
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if readings.bpm > 0 {
+                HStack(spacing: 3) {
+                    TempoBadge(bpm: readings.bpm)
+                    HelpTip(text: HelpText.tempo)
+                }
+                .transition(.opacity)
+            }
+            HStack(spacing: 3) {
+                StereoBadge(width: readings.stereoWidth)
+                HelpTip(text: HelpText.stereoWidth)
+            }
+            LevelMeter(level: readings.level)
+        }
+        .animation(.easeInOut(duration: 0.25), value: readings.bpm > 0)
+    }
+}
+
 private struct TempoBadge: View {
     let bpm: Float
 
@@ -188,7 +199,6 @@ private struct StereoBadge: View {
                 .offset(x: spread)
         }
         .frame(width: 26, height: 14)
-        .animation(.easeOut(duration: 0.2), value: width)
         .help("Stereo width")
     }
 }
@@ -205,7 +215,6 @@ private struct LevelMeter: View {
                     .frame(width: 3, height: 4 + CGFloat(index) * 0.9)
             }
         }
-        .animation(.linear(duration: 0.08), value: level)
         .frame(height: 18)
     }
 }
@@ -222,7 +231,7 @@ private struct ControlDock: View {
                 Divider().opacity(0.2)
             }
 
-            // Eleven modes don't fit a narrow window; let the row scroll.
+            // The modes don't all fit a narrow window; let the row scroll.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(VisualMode.allCases) { mode in
@@ -235,9 +244,16 @@ private struct ControlDock: View {
 
             HStack(spacing: 8) {
                 ForEach(Palette.all) { palette in
-                    PaletteSwatch(palette: palette, isSelected: engine.paletteIndex == palette.id) {
-                        engine.paletteIndex = palette.id
+                    PaletteSwatch(palette: palette,
+                                  isSelected: !engine.usesAlbumColors && engine.paletteIndex == palette.id) {
+                        engine.choosePalette(palette.id)
                     }
+                }
+                HStack(spacing: 2) {
+                    AlbumSwatch(palette: engine.albumPalette, isSelected: engine.usesAlbumColors) {
+                        engine.usesAlbumColors.toggle()
+                    }
+                    HelpTip(text: HelpText.albumColors)
                 }
 
                 Divider().frame(height: 24).opacity(0.25)
@@ -256,10 +272,12 @@ private struct ControlDock: View {
 
                 Spacer(minLength: 0)
 
-                if engine.isIdle {
-                    Text("waiting for audio")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                if engine.artworkDenied {
+                    Button("Allow album colors in Privacy & Security ▸ Automation") {
+                        engine.openPrivacySettings("Privacy_Automation")
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10))
                 }
             }
         }
@@ -276,6 +294,7 @@ private struct ControlDock: View {
         Menu {
             Picker("Auto-cycle", selection: $engine.autoCycleInterval) {
                 Text("Off").tag(0.0)
+                Text("Each new song").tag(VisualizerEngine.cycleOnTrackChange)
                 Text("Every 15 seconds").tag(15.0)
                 Text("Every 30 seconds").tag(30.0)
                 Text("Every minute").tag(60.0)
@@ -283,61 +302,147 @@ private struct ControlDock: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Image(systemName: engine.autoCycleInterval > 0 ? "shuffle.circle.fill" : "shuffle.circle")
+            Image(systemName: engine.autoCycleInterval != 0 ? "shuffle.circle.fill" : "shuffle.circle")
                 .font(.system(size: 13, weight: .medium))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 34, height: 38)
-        .background(engine.autoCycleInterval > 0 ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
+        .background(engine.autoCycleInterval != 0 ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .help("Auto-cycle visualizations")
     }
 
+    /// One row when there is space, two when there isn't.
     private var tuning: some View {
-        HStack(spacing: 16) {
-            LabeledSlider(title: "Sensitivity", value: $engine.sensitivity,
-                          range: 0.4...2.2, help: HelpText.sensitivity)
-            LabeledSlider(title: "Smoothing", value: $engine.smoothing,
-                          range: 0...1, help: HelpText.smoothing)
-            LabeledSlider(title: "Trails", value: $engine.trail,
-                          range: 0...1, help: HelpText.trails)
-            LabeledSlider(title: "Color drift", value: $engine.colorDrift,
-                          range: 0...1, help: HelpText.colorDrift)
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 3) {
-                    Text("Quality").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-                    HelpTip(text: HelpText.quality)
-                }
-                Picker("", selection: $engine.quality) {
-                    ForEach(RenderQuality.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
-                .controlSize(.mini)
-                .frame(width: 104)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) { sliders; extras }
+            VStack(spacing: 8) {
+                HStack(spacing: 14) { sliders }
+                HStack(spacing: 14) { extras }
             }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 3) {
-                    Toggle("HDR", isOn: $engine.edrEnabled)
-                    HelpTip(text: HelpText.hdr)
-                }
-                HStack(spacing: 3) {
-                    Toggle("Idle drift", isOn: $engine.idleAnimation)
-                    HelpTip(text: HelpText.idleDrift)
-                }
-            }
-            .toggleStyle(.checkbox)
-            .controlSize(.mini)
-            .font(.system(size: 10, weight: .medium))
-            .fixedSize()
-
-            Text("\(Int(engine.framesPerSecond.rounded())) fps")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .frame(width: 50, alignment: .trailing)
         }
+    }
+
+    @ViewBuilder
+    private var sliders: some View {
+        LabeledSlider(title: "Sensitivity", value: $engine.sensitivity,
+                      range: 0.4...2.2, help: HelpText.sensitivity)
+        LabeledSlider(title: "Smoothing", value: $engine.smoothing,
+                      range: 0...1, help: HelpText.smoothing)
+        LabeledSlider(title: "Trails", value: $engine.trail,
+                      range: 0...1, help: HelpText.trails)
+        LabeledSlider(title: "Glow", value: $engine.glow,
+                      range: 0...1, help: HelpText.glow)
+        LabeledSlider(title: "Color drift", value: $engine.colorDrift,
+                      range: 0...1, help: HelpText.colorDrift)
+    }
+
+    @ViewBuilder
+    private var extras: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 3) {
+                Text("Quality").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                HelpTip(text: HelpText.quality)
+            }
+            Picker("", selection: $engine.quality) {
+                ForEach(RenderQuality.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .controlSize(.mini)
+            .frame(width: 104)
+        }
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+            GridRow {
+                option("HDR", $engine.edrEnabled, HelpText.hdr)
+                option("Song titles", $engine.showsTrackTitles, HelpText.songTitles)
+            }
+            GridRow {
+                option("Idle drift", $engine.idleAnimation, HelpText.idleDrift)
+            }
+        }
+        .toggleStyle(.checkbox)
+        .controlSize(.mini)
+        .font(.system(size: 10, weight: .medium))
+        .fixedSize()
+        FrameRateLabel(readings: engine.readings)
+    }
+
+    private func option(_ title: String, _ value: Binding<Bool>, _ help: String) -> some View {
+        HStack(spacing: 3) {
+            Toggle(title, isOn: value)
+            HelpTip(text: help)
+        }
+    }
+}
+
+private struct FrameRateLabel: View {
+    @ObservedObject var readings: LiveReadings
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text("\(Int(readings.framesPerSecond.rounded())) fps")
+            Text("\(Int((readings.renderScale * 100).rounded()))%")
+        }
+        .font(.system(size: 10, design: .monospaced))
+        .foregroundStyle(.tertiary)
+        .frame(width: 50, alignment: .trailing)
+    }
+}
+
+/// Title and artist, shown briefly as a song starts — even with the controls hidden.
+private struct SongTitle: View {
+    let track: Track?
+    let raised: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let track {
+                Text(track.title)
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                Text(track.artist)
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+        .lineLimit(1)
+        .shadow(color: .black.opacity(0.7), radius: 10, y: 2)
+        .id(track?.title)
+        .transition(.opacity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .padding(.horizontal, 34)
+        .padding(.bottom, raised ? 210 : 40)
+        .animation(.easeInOut(duration: 0.6), value: track)
+        .animation(.easeInOut(duration: 0.35), value: raised)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Takes its colors from the current album cover.
+private struct AlbumSwatch: View {
+    let palette: Palette?
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(LinearGradient(colors: isSelected ? palette?.colors ?? [.gray.opacity(0.4)] : [.white.opacity(0.08)],
+                                     startPoint: .leading, endPoint: .trailing))
+                .frame(width: 26, height: 26)
+                .overlay(Image(systemName: "music.note").font(.system(size: 12, weight: .semibold))
+                    .shadow(radius: 2))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(.white.opacity(isSelected ? 0.9 : 0.12), lineWidth: isSelected ? 2 : 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Album colors")
+    }
+}
+
+private extension Palette {
+    var colors: [Color] {
+        stops.map { Color(red: Double($0.x), green: Double($0.y), blue: Double($0.z)) }
     }
 }
 
@@ -352,14 +457,14 @@ private struct ModeChip: View {
                 Image(systemName: mode.symbol).font(.system(size: 14, weight: .medium))
                 Text(mode.title).font(.system(size: 9, weight: .medium)).lineLimit(1)
             }
-            .frame(width: 68, height: 40)
+            .frame(width: 67, height: 40)
             .background(isSelected ? Color.white.opacity(0.16) : Color.white.opacity(0.03),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(.white.opacity(isSelected ? 0.35 : 0.06)))
         }
         .buttonStyle(.plain)
-        .help("\(mode.title) — \(mode.subtitle)")
+        .help("\(mode.title) — \(mode.subtitle) (\(mode.shortcut))")
     }
 }
 
@@ -371,9 +476,7 @@ private struct PaletteSwatch: View {
     var body: some View {
         Button(action: action) {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(LinearGradient(colors: palette.stops.map {
-                    Color(red: Double($0.x), green: Double($0.y), blue: Double($0.z))
-                }, startPoint: .leading, endPoint: .trailing))
+                .fill(LinearGradient(colors: palette.colors, startPoint: .leading, endPoint: .trailing))
                 .frame(width: 26, height: 26)
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(.white.opacity(isSelected ? 0.9 : 0.12), lineWidth: isSelected ? 2 : 1))
@@ -440,6 +543,20 @@ private struct ConnectingHint: View {
     }
 }
 
+/// Most starts take a few milliseconds; a spinner that only blinks looks like a fault.
+private struct DelayedConnectingHint: View {
+    @State private var isShown = false
+
+    var body: some View {
+        ConnectingHint()
+            .opacity(isShown ? 1 : 0)
+            .task {
+                try? await Task.sleep(for: .milliseconds(500))
+                isShown = true
+            }
+    }
+}
+
 private struct SilenceHint: View {
     var body: some View {
         Label("Play something — the visualizer follows your speakers", systemImage: "music.note")
@@ -468,7 +585,7 @@ private struct SilentTapHint: View {
             HStack(spacing: 10) {
                 Button("Open Privacy Settings") { engine.openPrivacySettings() }
                     .buttonStyle(.borderedProminent)
-                Button("Restart Capture") { engine.restart() }
+                Button("Restart Capture") { engine.start() }
                 Button("Dismiss") { engine.dismissPermissionHint() }
             }
         }
@@ -496,7 +613,7 @@ private struct PermissionCard: View {
             HStack(spacing: 10) {
                 Button("Open Privacy Settings") { engine.openPrivacySettings() }
                     .buttonStyle(.borderedProminent)
-                Button("Try Again") { engine.retryPermission() }
+                Button("Try Again") { engine.start() }
             }
         }
         .padding(28)

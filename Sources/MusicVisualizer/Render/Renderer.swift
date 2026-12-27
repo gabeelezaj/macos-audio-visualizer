@@ -26,20 +26,23 @@ struct Uniforms {
     var idle: Float = 0
     var spectrogramCursor: Float = 0
     var tempoConfidence: Float = 0
-    var padding0: Float = 0
-    var padding1: Float = 0
+    var travel: Float = 0
+    var padding: Float = 0
     var palette = (SIMD4<Float>(repeating: 0), SIMD4<Float>(repeating: 0),
                    SIMD4<Float>(repeating: 0), SIMD4<Float>(repeating: 0))
 }
 
+/// Must match `struct CompositeUniforms` in Shaders.metal (8 floats).
 private struct CompositeUniforms {
-    var trail: Float = 0
+    var decay: Float = 0
+    var zoom: Float = 0
     var edrScale: Float = 1
     var time: Float = 0
     var grain: Float = 0.010
-    /// 0 = show scene A only, 1 = show scene B only. Drives mode crossfades.
-    var transition: Float = 0
-    var padding = SIMD3<Float>(repeating: 0)
+    /// 0 = outgoing scene only, 1 = incoming scene only. Drives mode crossfades.
+    var transition: Float = 1
+    var glow: Float = 0
+    var padding: Float = 0
 }
 
 enum RenderQuality: Int, CaseIterable, Identifiable, Codable {
@@ -56,17 +59,13 @@ enum RenderQuality: Int, CaseIterable, Identifiable, Codable {
     }
 
     /// Fraction of the drawable the visualization is rendered at before upscaling.
-    func scale(forPixelCount pixels: Int) -> Float {
+    /// Nil means `QualityGovernor` decides from measured GPU time.
+    var fixedScale: Float? {
         switch self {
-        case .full: return 1.0
-        case .balanced: return 0.75
-        case .performance: return 0.55
-        case .automatic:
-            // Above roughly 4K the fragment cost of eight fullscreen shaders starts
-            // to bite; below it there is no reason not to render natively.
-            if pixels > 9_000_000 { return 0.6 }
-            if pixels > 4_500_000 { return 0.75 }
-            return 1.0
+        case .automatic: nil
+        case .full: 1.0
+        case .balanced: 0.75
+        case .performance: 0.55
         }
     }
 }
@@ -88,35 +87,67 @@ enum RendererError: LocalizedError {
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
-    static let spectrogramRows = 256
+    /// Waterfall history: 512 rows at a fixed 60 per second, so the scroll speed
+    /// doesn't depend on the display's refresh rate.
+    static let spectrogramRows = 512
+    static let spectrogramRate = 60.0
     /// Oversampled against the 512-sample waveform so the vectorscope trace is solid.
     static let stereoPointCount = 2048
+    static let particleCount = 120_000
+    private static let framesInFlight = 3
+    private static let bloomLevels = 5
 
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let library: MTLLibrary
     private let vertexFunction: MTLFunction
 
+    /// Filled from a background queue by `warmUp`, read on the main thread.
     private var scenePipelines: [VisualMode: MTLRenderPipelineState] = [:]
-    private var trailPipeline: MTLRenderPipelineState!
-    private var presentPipeline: MTLRenderPipelineState!
-    private var stereoPointPipeline: MTLRenderPipelineState!
+    private let pipelineLock = NSLock()
+    private let trailPipeline: MTLRenderPipelineState
+    private let presentPipeline: MTLRenderPipelineState
+    private let copyPipeline: MTLRenderPipelineState
+    private let bloomDownPipeline: MTLRenderPipelineState
+    private let bloomUpPipeline: MTLRenderPipelineState
+    private let stereoPointPipeline: MTLRenderPipelineState
+    private let particlePointPipeline: MTLRenderPipelineState
+    private let particleUpdatePipeline: MTLComputePipelineState
 
     private var sceneTextures: [MTLTexture] = []      // [current, outgoing]
     private var historyTextures: [MTLTexture] = []
+    private var bloomTextures: [MTLTexture] = []
     private var historyIndex = 0
+    /// Trails from before a resize, waiting to be copied into the new targets.
+    private var carriedHistory: MTLTexture?
     private var renderSize = CGSize(width: 1, height: 1)
     private var drawableSize = CGSize(width: 1, height: 1)
 
-    private let spectrumTexture: MTLTexture
-    private let waveTexture: MTLTexture
+    /// One set of data textures per in-flight frame: the CPU must never overwrite a
+    /// texture the GPU is still reading.
+    private let spectrumTextures: [MTLTexture]
+    private let waveTextures: [MTLTexture]
+    private let inFlight = DispatchSemaphore(value: Renderer.framesInFlight)
+    private var frameSlot = 0
+    private var interleaved = [Float](repeating: 0, count: SpectrumAnalyzer.waveformCount * 2)
+
     private let spectrogramTexture: MTLTexture
     private var spectrogramRow = 0
-    private var spectrogramScratch = [Float](repeating: 0, count: SpectrumAnalyzer.bandCount)
+    private var spectrogramClock = 0.0
+    /// Allocated the first time Flow is shown.
+    private var particleBuffer: MTLBuffer?
 
     private var uniforms = Uniforms()
-    private var startTime = CACurrentMediaTime()
     private var lastFrameTime = CACurrentMediaTime()
+
+    // Motion that depends on the music is integrated, never computed as time x level:
+    // that product lurches further with every kick the longer the app has been open.
+    private var elapsed = 0.0
+    private var travel = 0.0
+    private var hue: Float = 0
+    private var easedBeatPhase: Float = 0
+    private var lastBeatPhase: Float = 0
+    private var paletteStops = Palette.all[0].stops
 
     // MARK: - Settings (written from the UI thread)
     var mode: VisualMode = .aurora {
@@ -125,12 +156,18 @@ final class Renderer: NSObject, MTKViewDelegate {
     var palette: Palette = Palette.all[0]
     var sensitivity: Float = 1
     var trail: Float = 0.2
+    var glow: Float = 0.5
     var colorDrift: Float = 0.35
     var edrEnabled = true
     var isPaused = false
     var quality: RenderQuality = .automatic {
-        didSet { if quality != oldValue { allocateTargets(size: drawableSize) } }
+        didSet {
+            guard quality != oldValue else { return }
+            governor.reset()
+            allocateTargets(size: drawableSize)
+        }
     }
+    private var governor = QualityGovernor()
 
     /// Crossfade state: which mode is fading out, and how far along we are.
     private var outgoingMode: VisualMode?
@@ -139,8 +176,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// Supplies the latest analysis for a given frame duration, once per displayed frame.
     var frameProvider: ((Float) -> AudioFrame)?
-    /// Reports measured frame rate back to the UI roughly twice a second.
-    var onFrameRate: ((Double) -> Void)?
+    /// Reports measured frame rate and render scale back to the UI roughly twice a second.
+    var onFrameRate: ((Double, Float) -> Void)?
     private var frameCounter = 0
     private var frameRateClock = CACurrentMediaTime()
 
@@ -151,90 +188,95 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let queue = device.makeCommandQueue() else { throw RendererError.noDevice }
         commandQueue = queue
 
+        let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: shaderSource, options: nil)
         } catch {
             throw RendererError.shaderCompilation(error.localizedDescription)
         }
-        guard let vertex = library.makeFunction(name: "fullscreen_vertex") else {
-            throw RendererError.missingFunction("fullscreen_vertex")
+        self.library = library
+        func function(_ name: String) throws -> MTLFunction {
+            guard let function = library.makeFunction(name: name) else {
+                throw RendererError.missingFunction(name)
+            }
+            return function
         }
-        vertexFunction = vertex
+        let fullscreen = try function("fullscreen_vertex")
+        vertexFunction = fullscreen
 
-        func makeDataTexture(_ width: Int, _ height: Int, _ format: MTLPixelFormat) -> MTLTexture? {
+        func pipeline(_ fragment: String, vertex: MTLFunction? = nil,
+                      format: MTLPixelFormat = .rgba16Float, additive: Bool = false) throws -> MTLRenderPipelineState {
+            try Self.makePipeline(device: device, label: fragment, vertex: vertex ?? fullscreen,
+                                  fragment: function(fragment), format: format, additive: additive)
+        }
+        trailPipeline = try pipeline("trail_fragment")
+        presentPipeline = try pipeline("present_fragment", format: pixelFormat)
+        copyPipeline = try pipeline("copy_fragment")
+        bloomDownPipeline = try pipeline("bloom_down_fragment")
+        bloomUpPipeline = try pipeline("bloom_up_fragment", additive: true)
+        stereoPointPipeline = try pipeline("stereo_point_fragment",
+                                           vertex: function("stereo_point_vertex"), additive: true)
+        particlePointPipeline = try pipeline("flow_point_fragment",
+                                             vertex: function("flow_vertex"), additive: true)
+        particleUpdatePipeline = try device.makeComputePipelineState(function: function("flow_update"))
+
+        // Every data texture carries left in .r and right in .g.
+        func dataTexture(_ width: Int, _ height: Int) throws -> MTLTexture {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: width, height: height, mipmapped: false)
+                pixelFormat: .rg32Float, width: width, height: height, mipmapped: false)
             descriptor.usage = .shaderRead
             descriptor.storageMode = .shared
-            return device.makeTexture(descriptor: descriptor)
+            guard let texture = device.makeTexture(descriptor: descriptor) else { throw RendererError.noDevice }
+            return texture
         }
-        // Both data textures carry left in .r and right in .g.
-        guard let spectrum = makeDataTexture(SpectrumAnalyzer.bandCount, 1, .rg32Float),
-              let wave = makeDataTexture(SpectrumAnalyzer.waveformCount, 1, .rg32Float),
-              let spectrogram = makeDataTexture(SpectrumAnalyzer.bandCount, Self.spectrogramRows, .r32Float) else {
-            throw RendererError.noDevice
-        }
-        spectrumTexture = spectrum
-        waveTexture = wave
-        spectrogramTexture = spectrogram
+        spectrumTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.bandCount, 1) }
+        waveTextures = try (0..<Self.framesInFlight).map { _ in try dataTexture(SpectrumAnalyzer.waveformCount, 1) }
+        spectrogramTexture = try dataTexture(SpectrumAnalyzer.bandCount, Self.spectrogramRows)
 
         super.init()
 
-        assert(MemoryLayout<Uniforms>.stride == 160, "Uniforms layout drifted from the shader")
-        trailPipeline = try makePipeline(fragment: "trail_fragment", pixelFormat: .rgba16Float)
-        presentPipeline = try makePipeline(fragment: "present_fragment", pixelFormat: pixelFormat)
-        stereoPointPipeline = try makeStereoPointPipeline()
-        _ = try pipeline(for: mode)
+        precondition(MemoryLayout<Uniforms>.stride == 160, "Uniforms layout drifted from the shader")
+        precondition(MemoryLayout<CompositeUniforms>.stride == 32, "CompositeUniforms layout drifted from the shader")
+        clearSpectrogram()
+        _ = try scenePipeline(for: mode)
     }
 
-    private func makePipeline(fragment name: String, pixelFormat: MTLPixelFormat) throws -> MTLRenderPipelineState {
-        guard let function = library.makeFunction(name: name) else {
-            throw RendererError.missingFunction(name)
-        }
+    private static func makePipeline(device: MTLDevice, label: String, vertex: MTLFunction,
+                                     fragment: MTLFunction, format: MTLPixelFormat,
+                                     additive: Bool) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = name
-        descriptor.vertexFunction = vertexFunction
-        descriptor.fragmentFunction = function
-        descriptor.colorAttachments[0].pixelFormat = pixelFormat
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    /// Additive point sprites, one per waveform sample.
-    private func makeStereoPointPipeline() throws -> MTLRenderPipelineState {
-        guard let vertex = library.makeFunction(name: "stereo_point_vertex") else {
-            throw RendererError.missingFunction("stereo_point_vertex")
-        }
-        guard let fragment = library.makeFunction(name: "stereo_point_fragment") else {
-            throw RendererError.missingFunction("stereo_point_fragment")
-        }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = "stereo points"
+        descriptor.label = label
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment
-        descriptor.colorAttachments[0].pixelFormat = .rgba16Float
-        descriptor.colorAttachments[0].isBlendingEnabled = true
-        descriptor.colorAttachments[0].rgbBlendOperation = .add
-        descriptor.colorAttachments[0].alphaBlendOperation = .add
-        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
-        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        let attachment = descriptor.colorAttachments[0]!
+        attachment.pixelFormat = format
+        if additive {
+            attachment.isBlendingEnabled = true
+            attachment.sourceRGBBlendFactor = .one
+            attachment.sourceAlphaBlendFactor = .one
+            attachment.destinationRGBBlendFactor = .one
+            attachment.destinationAlphaBlendFactor = .one
+        }
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     /// Pipelines are built on first use so switching modes never stalls startup.
-    private func pipeline(for mode: VisualMode) throws -> MTLRenderPipelineState {
-        if let existing = scenePipelines[mode] { return existing }
-        let state = try makePipeline(fragment: mode.fragmentFunction, pixelFormat: .rgba16Float)
-        scenePipelines[mode] = state
+    private func scenePipeline(for mode: VisualMode) throws -> MTLRenderPipelineState {
+        if let existing = pipelineLock.withLock({ scenePipelines[mode] }) { return existing }
+        guard let fragment = library.makeFunction(name: mode.fragmentFunction) else {
+            throw RendererError.missingFunction(mode.fragmentFunction)
+        }
+        let state = try Self.makePipeline(device: device, label: mode.fragmentFunction,
+                                          vertex: vertexFunction, fragment: fragment,
+                                          format: .rgba16Float, additive: false)
+        pipelineLock.withLock { scenePipelines[mode] = state }
         return state
     }
 
     /// Compiles every mode ahead of time so the first switch is glitch-free.
     func warmUp() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            for mode in VisualMode.allCases { _ = try? self.pipeline(for: mode) }
+            for mode in VisualMode.allCases { _ = try? self?.scenePipeline(for: mode) }
         }
     }
 
@@ -247,57 +289,110 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: - Render targets
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        governor.reset()
         allocateTargets(size: size)
     }
 
+    private var renderScale: Float { quality.fixedScale ?? governor.scale }
+
     private func allocateTargets(size: CGSize) {
         drawableSize = size
-        let pixels = Int(size.width * size.height)
-        let scale = quality.scale(forPixelCount: pixels)
-        let width = max(1, Int((size.width * CGFloat(scale)).rounded()))
-        let height = max(1, Int((size.height * CGFloat(scale)).rounded()))
+        let width = max(1, Int((size.width * CGFloat(renderScale)).rounded()))
+        let height = max(1, Int((size.height * CGFloat(renderScale)).rounded()))
+        if sceneTextures.count == 2, Int(renderSize.width) == width, Int(renderSize.height) == height { return }
         renderSize = CGSize(width: width, height: height)
+        if historyTextures.count == 2 { carriedHistory = historyTextures[historyIndex] }
 
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .private
-        sceneTextures = (0..<2).compactMap { _ in device.makeTexture(descriptor: descriptor) }
-        historyTextures = (0..<2).compactMap { _ in device.makeTexture(descriptor: descriptor) }
+        func target(_ width: Int, _ height: Int) -> MTLTexture? {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float, width: max(1, width), height: max(1, height), mipmapped: false)
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .private
+            return device.makeTexture(descriptor: descriptor)
+        }
+        sceneTextures = (0..<2).compactMap { _ in target(width, height) }
+        historyTextures = (0..<2).compactMap { _ in target(width, height) }
+        bloomTextures = (1...Self.bloomLevels).compactMap { target(width >> $0, height >> $0) }
         historyIndex = 0
     }
 
     // MARK: - Frame
 
     func draw(in view: MTKView) {
-        guard !isPaused,
-              let drawable = view.currentDrawable,
-              let descriptor = view.currentRenderPassDescriptor,
-              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-
-        if sceneTextures.count < 2 || historyTextures.count < 2 {
-            allocateTargets(size: view.drawableSize)
-        }
-        guard sceneTextures.count == 2, historyTextures.count == 2 else { return }
+        guard !isPaused, view.drawableSize.width >= 1, view.drawableSize.height >= 1 else { return }
+        if view.drawableSize != drawableSize || sceneTextures.isEmpty { allocateTargets(size: view.drawableSize) }
 
         let now = CACurrentMediaTime()
-        let delta = min(0.1, now - lastFrameTime)
+        let interval = now - lastFrameTime
+        let delta = min(0.1, interval)
         lastFrameTime = now
+
+        let screen = view.window?.screen
+        let headroom = Float(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1)
+        let audio = frameProvider?(Float(delta)) ?? .empty(bands: SpectrumAnalyzer.bandCount,
+                                                          waveform: SpectrumAnalyzer.waveformCount)
+        inFlight.wait()
+        guard let drawable = view.currentDrawable,
+              let descriptor = view.currentRenderPassDescriptor,
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              encodeFrame(audio, delta: delta, headroom: headroom,
+                          commandBuffer: commandBuffer, output: descriptor) else {
+            inFlight.signal()
+            return
+        }
         reportFrameRate(now: now)
 
-        let audio = frameProvider?(Float(delta)) ?? AudioFrame.empty(bands: SpectrumAnalyzer.bandCount,
-                                                                    waveform: SpectrumAnalyzer.waveformCount)
-        upload(audio)
-        updateUniforms(audio: audio, now: now, delta: delta, view: view)
+        let displayInterval = 1 / Double(max(60, min(view.preferredFramesPerSecond, screen?.maximumFramesPerSecond ?? 60)))
+        commandBuffer.addCompletedHandler { [weak self, inFlight] buffer in
+            inFlight.signal()
+            let gpuTime = buffer.gpuEndTime - buffer.gpuStartTime
+            DispatchQueue.main.async { self?.recordGPUTime(gpuTime, interval: interval, displayInterval: displayInterval) }
+        }
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    private func recordGPUTime(_ time: Double, interval: Double, displayInterval: Double) {
+        guard quality == .automatic, transition >= 1 else { return }
+        if governor.record(gpuTime: time, interval: interval, displayInterval: displayInterval) {
+            allocateTargets(size: drawableSize)
+        }
+    }
+
+    /// Everything between "here is some audio" and "the output texture is full".
+    private func encodeFrame(_ audio: AudioFrame, delta: Double, headroom: Float,
+                             commandBuffer: MTLCommandBuffer,
+                             output: MTLRenderPassDescriptor) -> Bool {
+        guard sceneTextures.count == 2, historyTextures.count == 2,
+              bloomTextures.count == Self.bloomLevels else { return false }
+
+        frameSlot = (frameSlot + 1) % Self.framesInFlight
+        upload(audio, delta: delta)
+        updateUniforms(audio: audio, delta: delta, headroom: headroom)
 
         if transition < 1 {
             transition = min(1, transition + Float(delta) / transitionDuration)
             if transition >= 1 { outgoingMode = nil }
         }
 
-        var composite = CompositeUniforms(trail: trail, edrScale: uniforms.edrScale,
-                                          time: uniforms.time, grain: 0.010,
-                                          transition: smoothstep(transition))
+        // Trails are tuned at 60 fps; raising to the elapsed share of a 60 Hz frame
+        // makes them last equally long at any refresh rate.
+        let steps = Float(delta * 60)
+        var composite = CompositeUniforms(decay: pow(pow(max(0, trail), 0.6) * 0.95, steps),
+                                          zoom: 0.004 * trail * steps,
+                                          edrScale: uniforms.edrScale, time: uniforms.time,
+                                          transition: smoothstep(transition), glow: glow * 0.9)
+
+        if mode.overlay == .particles || outgoingMode?.overlay == .particles {
+            updateParticles(commandBuffer)
+        }
+
+        if let source = carriedHistory {
+            carriedHistory = nil
+            fullscreenPass(commandBuffer, into: historyTextures[historyIndex], pipeline: copyPipeline) {
+                $0.setFragmentTexture(source, index: 0)
+            }
+        }
 
         // Pass 1 — the visualization(s). During a mode change both run, and the
         // trail pass blends them, so a switch dissolves instead of cutting.
@@ -306,81 +401,139 @@ final class Renderer: NSObject, MTKViewDelegate {
             renderScene(outgoingMode, into: sceneTextures[1], commandBuffer: commandBuffer)
         }
 
-        let previousHistory = historyTextures[historyIndex]
-        let nextHistory = historyTextures[1 - historyIndex]
-        historyIndex = 1 - historyIndex
-
         // Pass 2 — blend the (possibly crossfading) scene with the previous frame.
-        let trailPass = MTLRenderPassDescriptor()
-        trailPass.colorAttachments[0].texture = nextHistory
-        trailPass.colorAttachments[0].loadAction = .clear
-        trailPass.colorAttachments[0].storeAction = .store
-        trailPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
-        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: trailPass) {
-            encoder.setRenderPipelineState(trailPipeline)
-            encoder.setFragmentBytes(&composite, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(sceneTextures[0], index: 0)
-            encoder.setFragmentTexture(previousHistory, index: 1)
-            encoder.setFragmentTexture(outgoingMode == nil ? sceneTextures[0] : sceneTextures[1], index: 2)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            encoder.endEncoding()
+        let previousHistory = historyTextures[historyIndex]
+        historyIndex = 1 - historyIndex
+        let picture = historyTextures[historyIndex]
+        fullscreenPass(commandBuffer, into: picture, pipeline: trailPipeline) {
+            $0.setFragmentBytes(&composite, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
+            $0.setFragmentTexture(self.sceneTextures[0], index: 0)
+            $0.setFragmentTexture(previousHistory, index: 1)
+            $0.setFragmentTexture(self.outgoingMode == nil ? self.sceneTextures[0] : self.sceneTextures[1], index: 2)
         }
 
-        // Pass 3 — tone map, upscale if we rendered below native, and present.
-        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) {
-            encoder.setRenderPipelineState(presentPipeline)
-            encoder.setFragmentBytes(&composite, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(nextHistory, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            encoder.endEncoding()
-        }
+        // Pass 3 — glow. The trails feed it but it never feeds back into them, or the
+        // picture would brighten itself to white.
+        if glow > 0.001 { renderBloom(from: picture, commandBuffer: commandBuffer) }
 
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
+        // Pass 4 — tone map, upscale if we rendered below native, and present.
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: output) else { return false }
+        encoder.setRenderPipelineState(presentPipeline)
+        encoder.setFragmentBytes(&composite, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(picture, index: 0)
+        encoder.setFragmentTexture(bloomTextures[0], index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func fullscreenPass(_ commandBuffer: MTLCommandBuffer, into texture: MTLTexture,
+                                pipeline: MTLRenderPipelineState, load: MTLLoadAction = .dontCare,
+                                configure: (MTLRenderCommandEncoder) -> Void) {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = load
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.setRenderPipelineState(pipeline)
+        configure(encoder)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    private func renderBloom(from picture: MTLTexture, commandBuffer: MTLCommandBuffer) {
+        var source = picture
+        for (level, texture) in bloomTextures.enumerated() {
+            var threshold: Float = level == 0 ? 0.55 : 0
+            fullscreenPass(commandBuffer, into: texture, pipeline: bloomDownPipeline) {
+                $0.setFragmentBytes(&threshold, length: MemoryLayout<Float>.size, index: 0)
+                $0.setFragmentTexture(source, index: 0)
+            }
+            source = texture
+        }
+        for level in stride(from: bloomTextures.count - 1, to: 0, by: -1) {
+            fullscreenPass(commandBuffer, into: bloomTextures[level - 1],
+                           pipeline: bloomUpPipeline, load: .load) {
+                $0.setFragmentTexture(self.bloomTextures[level], index: 0)
+            }
+        }
+    }
+
+    private func updateParticles(_ commandBuffer: MTLCommandBuffer) {
+        if particleBuffer == nil {
+            // Shared buffers start zeroed, which the kernel reads as "not born yet".
+            particleBuffer = device.makeBuffer(length: Self.particleCount * 32, options: .storageModeShared)
+        }
+        guard let particleBuffer, let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        encoder.setComputePipelineState(particleUpdatePipeline)
+        encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setBuffer(particleBuffer, offset: 0, index: 1)
+        encoder.setTexture(spectrumTextures[frameSlot], index: 0)
+        encoder.dispatchThreads(
+            MTLSize(width: Self.particleCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: particleUpdatePipeline.threadExecutionWidth, height: 1, depth: 1))
+        encoder.endEncoding()
     }
 
     private func renderScene(_ mode: VisualMode, into texture: MTLTexture,
                              commandBuffer: MTLCommandBuffer) {
-        guard let scenePipeline = try? pipeline(for: mode) else { return }
+        guard let scenePipeline = try? scenePipeline(for: mode) else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
-        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
 
         encoder.setRenderPipelineState(scenePipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-        encoder.setFragmentTexture(spectrumTexture, index: 0)
-        encoder.setFragmentTexture(waveTexture, index: 1)
+        encoder.setFragmentTexture(spectrumTextures[frameSlot], index: 0)
+        encoder.setFragmentTexture(waveTextures[frameSlot], index: 1)
         encoder.setFragmentTexture(spectrogramTexture, index: 2)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-        if mode.overlay == .stereoPoints {
+        switch mode.overlay {
+        case .none:
+            break
+        case .stereoPoints:
             encoder.setRenderPipelineState(stereoPointPipeline)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            encoder.setVertexTexture(waveTexture, index: 1)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .point, vertexStart: 0,
-                                   vertexCount: Self.stereoPointCount)
+            encoder.setVertexTexture(waveTextures[frameSlot], index: 1)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: Self.stereoPointCount)
+        case .particles:
+            guard let particleBuffer else { break }
+            encoder.setRenderPipelineState(particlePointPipeline)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            encoder.setVertexBuffer(particleBuffer, offset: 0, index: 1)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: Self.particleCount)
         }
         encoder.endEncoding()
     }
 
-    private func updateUniforms(audio: AudioFrame, now: CFTimeInterval,
-                                delta: CFTimeInterval, view: MTKView) {
+    private func updateUniforms(audio: AudioFrame, delta: Double, headroom: Float) {
         let width = Float(renderSize.width)
         let height = Float(renderSize.height)
+        let dt = Float(delta)
+
+        elapsed += delta
+        travel += delta * Double(0.42 + audio.bass)
+        // Each beat turns the scene a notch; ease into it so it reads as a push.
+        easedBeatPhase += (audio.beatPhase - easedBeatPhase) * (1 - exp(-dt / 0.06))
+        hue = fract(hue + dt * 0.01 * colorDrift + max(0, audio.beatPhase - lastBeatPhase) * 0.002 * colorDrift)
+        lastBeatPhase = audio.beatPhase
+        let ease = 1 - exp(-dt / 0.30)
+        for index in 0..<4 { paletteStops[index] += (palette.stops[index] - paletteStops[index]) * ease }
+
         uniforms.resolution = SIMD2(width, height)
         uniforms.aspect = max(0.1, width / max(height, 1))
-        uniforms.time = Float(now - startTime)
-        uniforms.dt = Float(delta)
+        uniforms.time = Float(elapsed)
+        uniforms.dt = dt
+        uniforms.travel = Float(travel)
         uniforms.level = audio.level
         uniforms.bass = audio.bass
         uniforms.mid = audio.mid
         uniforms.treble = audio.treble
         uniforms.beat = audio.beat
-        uniforms.beatPhase = audio.beatPhase
+        uniforms.beatPhase = easedBeatPhase
         uniforms.tempoPhase = audio.tempoPhase
         uniforms.bpm = audio.bpm
         uniforms.sensitivity = sensitivity
@@ -389,61 +542,136 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms.balance = audio.balance
         uniforms.idle = audio.isIdle ? 1 : 0
         uniforms.tempoConfidence = audio.tempoConfidence
-        uniforms.spectrogramCursor = Float(spectrogramRow) / Float(Self.spectrogramRows)
-        uniforms.hue = fract(uniforms.time * 0.01 * colorDrift + audio.beatPhase * 0.002 * colorDrift)
-        let headroom = edrEnabled
-            ? Float(max(1.0, view.window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1))
-            : 1
-        uniforms.edrScale = min(2.2, headroom)
-        uniforms.palette = (palette.stops[0], palette.stops[1], palette.stops[2], palette.stops[3])
+        // Sits between the last two rows, so the scroll is smooth at any frame rate.
+        uniforms.spectrogramCursor = Float((Double(spectrogramRow) - 0.5 + spectrogramClock)
+                                           / Double(Self.spectrogramRows))
+        uniforms.hue = hue
+        uniforms.edrScale = edrEnabled ? min(3, max(1, headroom)) : 1
+        uniforms.palette = (paletteStops[0], paletteStops[1], paletteStops[2], paletteStops[3])
     }
 
-    private func upload(_ audio: AudioFrame) {
-        // Interleave left/right into the .rg channels the shaders expect.
-        var interleaved = [Float](repeating: 0, count: SpectrumAnalyzer.bandCount * 2)
-        for index in 0..<SpectrumAnalyzer.bandCount {
-            interleaved[index * 2] = audio.spectrumLeft[index]
-            interleaved[index * 2 + 1] = audio.spectrumRight[index]
+    private func upload(_ audio: AudioFrame, delta: Double) {
+        func write(_ left: [Float], _ right: [Float], to texture: MTLTexture, row: Int) {
+            for index in 0..<left.count {
+                interleaved[index * 2] = left[index]
+                interleaved[index * 2 + 1] = right[index]
+            }
+            interleaved.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, row, left.count, 1), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!,
+                                bytesPerRow: left.count * 2 * MemoryLayout<Float>.size)
+            }
         }
-        interleaved.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
-            spectrumTexture.replace(region: MTLRegionMake2D(0, 0, SpectrumAnalyzer.bandCount, 1),
-                                    mipmapLevel: 0, withBytes: base,
-                                    bytesPerRow: SpectrumAnalyzer.bandCount * 2 * MemoryLayout<Float>.size)
-        }
+        write(audio.waveformLeft, audio.waveformRight, to: waveTextures[frameSlot], row: 0)
+        write(audio.spectrumLeft, audio.spectrumRight, to: spectrumTextures[frameSlot], row: 0)
 
-        var waves = [Float](repeating: 0, count: SpectrumAnalyzer.waveformCount * 2)
-        for index in 0..<SpectrumAnalyzer.waveformCount {
-            waves[index * 2] = audio.waveformLeft[index]
-            waves[index * 2 + 1] = audio.waveformRight[index]
+        spectrogramClock += delta * Self.spectrogramRate
+        while spectrogramClock >= 1 {
+            spectrogramClock -= 1
+            spectrogramRow = (spectrogramRow + 1) % Self.spectrogramRows
+            write(audio.spectrumLeft, audio.spectrumRight, to: spectrogramTexture, row: spectrogramRow)
         }
-        waves.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
-            waveTexture.replace(region: MTLRegionMake2D(0, 0, SpectrumAnalyzer.waveformCount, 1),
-                                mipmapLevel: 0, withBytes: base,
-                                bytesPerRow: SpectrumAnalyzer.waveformCount * 2 * MemoryLayout<Float>.size)
-        }
+    }
 
-        // One new row of history per frame; the shader reads backwards from the cursor.
-        spectrogramRow = (spectrogramRow + 1) % Self.spectrogramRows
-        spectrogramScratch = audio.spectrum
-        spectrogramScratch.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
+    /// New textures hold whatever was in that memory before; history must start silent.
+    private func clearSpectrogram() {
+        let zeros = [Float](repeating: 0, count: SpectrumAnalyzer.bandCount * 2 * Self.spectrogramRows)
+        zeros.withUnsafeBytes { bytes in
             spectrogramTexture.replace(
-                region: MTLRegionMake2D(0, spectrogramRow, SpectrumAnalyzer.bandCount, 1),
-                mipmapLevel: 0, withBytes: base,
-                bytesPerRow: SpectrumAnalyzer.bandCount * MemoryLayout<Float>.size)
+                region: MTLRegionMake2D(0, 0, SpectrumAnalyzer.bandCount, Self.spectrogramRows),
+                mipmapLevel: 0, withBytes: bytes.baseAddress!,
+                bytesPerRow: SpectrumAnalyzer.bandCount * 2 * MemoryLayout<Float>.size)
         }
     }
 
     private func reportFrameRate(now: CFTimeInterval) {
         frameCounter += 1
-        let elapsed = now - frameRateClock
-        if elapsed >= 0.5 {
-            onFrameRate?(Double(frameCounter) / elapsed)
+        let interval = now - frameRateClock
+        if interval >= 0.5 {
+            onFrameRate?(Double(frameCounter) / interval, renderScale)
             frameCounter = 0
             frameRateClock = now
         }
+    }
+
+    // MARK: - Offscreen
+
+    /// Renders one frame without a window and waits for it. Used by `--render`.
+    /// Returns the GPU time in seconds.
+    func renderOffscreen(_ audio: AudioFrame, delta: Double, headroom: Float = 1,
+                         into texture: MTLTexture) -> Double {
+        allocateTargets(size: CGSize(width: texture.width, height: texture.height))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              encodeFrame(audio, delta: delta, headroom: headroom,
+                          commandBuffer: commandBuffer, output: pass) else { return 0 }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if let error = commandBuffer.error { print("GPU error: \(error.localizedDescription)") }
+        return commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+    }
+
+    /// Ends any crossfade and drops the trails, so a test render starts clean.
+    func finishTransition() {
+        outgoingMode = nil
+        transition = 1
+        sceneTextures = []
+        historyTextures = []
+        carriedHistory = nil
+    }
+}
+
+/// Picks the render scale for `Auto` by noticing when the GPU can't keep up, not by
+/// guessing which screen sizes are "too big" — that depends on the Mac and the mode.
+///
+/// GPU time alone is misleading: under light load the GPU lowers its clock, so easy
+/// frames take nearly as long as hard ones. It is only overloaded when it is busy for
+/// the whole interval between frames *and* those frames arrive late.
+struct QualityGovernor {
+    private static let steps: [Float] = [1, 0.85, 0.7, 0.55]
+    private var step = 0
+    private var averageTime = 0.0
+    private var averageInterval = 0.0
+    private var samples = 0
+    /// Frames to wait before trying a sharper step again; doubles after each failure.
+    private var patience = 600
+    private var justSharpened = false
+
+    var scale: Float { Self.steps[step] }
+
+    mutating func reset() { self = QualityGovernor() }
+
+    /// Feeds in one frame: how long the GPU worked, how long since the previous frame,
+    /// and the shortest interval the display allows. Returns true when the scale changed.
+    mutating func record(gpuTime: Double, interval: Double, displayInterval: Double) -> Bool {
+        // Long gaps are the window being moved or uncovered, not a slow GPU.
+        guard gpuTime > 0, interval > 0, interval < 0.25 else { return false }
+        samples += 1
+        let weight = samples == 1 ? 1 : 0.05
+        averageTime += (gpuTime - averageTime) * weight
+        averageInterval += (interval - averageInterval) * weight
+        guard samples >= 90 else { return false }
+
+        let isLate = averageInterval > displayInterval * 1.12
+        let isSaturated = averageTime > averageInterval * 0.92
+        if isLate, isSaturated {
+            guard step < Self.steps.count - 1 else { return false }
+            if justSharpened { patience = min(patience * 2, 40_000) }
+            step += 1
+            samples = 0
+            justSharpened = false
+            return true
+        }
+        if step > 0, !isSaturated, samples >= patience {
+            step -= 1
+            samples = 0
+            justSharpened = true
+            return true
+        }
+        return false
     }
 }
 
