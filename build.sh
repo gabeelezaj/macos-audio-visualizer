@@ -24,7 +24,10 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 echo "▸ Signing…"
 # Ad-hoc signature. macOS ties the audio-recording grant to this signature, so a
 # rebuild can re-trigger the permission prompt once.
-codesign --force --sign - --timestamp=none "$APP" >/dev/null 2>&1
+if ! SIGNING="$(codesign --force --sign - --timestamp=none "$APP" 2>&1)"; then
+    echo "$SIGNING" >&2
+    exit 1
+fi
 
 echo "✓ Built $(pwd)/$APP"
 echo "  Run it with:  open $APP"

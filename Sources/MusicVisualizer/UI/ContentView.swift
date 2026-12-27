@@ -3,14 +3,18 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var engine: VisualizerEngine
     @StateObject private var host = RenderHost()
-    @State private var controlsVisible = true
+    @State private var controlsVisible: Bool
+    private let startsHidden: Bool
     @State private var hideWorkItem: DispatchWorkItem?
     /// The help marker being hovered. Reading one means holding the pointer still,
     /// which is exactly what the auto-hide timer waits for.
     @State private var activeHelp: ActiveHelp?
 
-    init(engine: VisualizerEngine, activeHelp: ActiveHelp? = nil) {
+    /// Starts with the controls hidden only for `--snapshot`.
+    init(engine: VisualizerEngine, activeHelp: ActiveHelp? = nil, controlsVisible: Bool = true) {
         self.engine = engine
+        startsHidden = !controlsVisible
+        _controlsVisible = State(initialValue: controlsVisible)
         _activeHelp = State(initialValue: activeHelp)
     }
 
@@ -27,6 +31,7 @@ struct ContentView: View {
             }
 
             SongTitle(track: engine.announcedTrack, raised: controlsVisible)
+            KeyNotice(text: controlsVisible ? nil : engine.notice)
             overlay
         }
         .background(WindowAccessor())
@@ -34,7 +39,7 @@ struct ContentView: View {
         .onContinuousHover { phase in
             if case .active = phase { revealControls() }
         }
-        .onAppear { revealControls() }
+        .onAppear { if !startsHidden { revealControls() } }
         .onChange(of: activeHelp?.id) { revealControls() }
         .onChange(of: engine.showsSettings) { revealControls() }
         .onChange(of: controlsVisible) { engine.controlsVisible = controlsVisible }
@@ -58,13 +63,13 @@ struct ContentView: View {
                 PermissionCard(engine: engine)
                 Spacer(minLength: 0)
             } else if case .failed(let message) = engine.status {
-                FailureView(title: "Audio capture failed", message: message)
+                FailureView(title: "Audio capture failed", message: message) { engine.start() }
                 Spacer(minLength: 0)
             } else if engine.suspectsMissingPermission {
                 SilentTapHint(engine: engine)
                 Spacer(minLength: 0)
             } else if engine.isSilent {
-                SilenceHint()
+                SilenceHint(appName: engine.followedAppName)
                 Spacer(minLength: 0)
             }
 
@@ -82,6 +87,12 @@ struct ContentView: View {
         hideWorkItem?.cancel()
         guard activeHelp == nil else { return }
         let item = DispatchWorkItem {
+            // A slider being dragged or an open menu sends no hover events, so stillness
+            // here doesn't mean the controls are finished with.
+            if NSEvent.pressedMouseButtons != 0 || RunLoop.main.currentMode == .eventTracking {
+                revealControls()
+                return
+            }
             controlsVisible = false
             NSCursor.setHiddenUntilMouseMoves(true)
         }
@@ -426,6 +437,28 @@ private struct SongTitle: View {
     }
 }
 
+/// Says what a key press did while the controls, which would otherwise show it, are hidden.
+private struct KeyNotice: View {
+    let text: String?
+
+    var body: some View {
+        VStack {
+            if let text {
+                Text(text)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .panelBackground(cornerRadius: 14)
+                    .transition(.opacity)
+            }
+            Spacer()
+        }
+        .padding(.top, 44)
+        .animation(.easeInOut(duration: 0.25), value: text)
+        .allowsHitTesting(false)
+    }
+}
+
 /// Takes its colors from the current album cover.
 private struct AlbumSwatch: View {
     let palette: Palette?
@@ -445,6 +478,7 @@ private struct AlbumSwatch: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Album colors")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -475,6 +509,7 @@ private struct ModeChip: View {
         }
         .buttonStyle(.plain)
         .help("\(mode.subtitle) (press \(mode.shortcut))")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -493,6 +528,8 @@ private struct PaletteSwatch: View {
         }
         .buttonStyle(.plain)
         .help(palette.name)
+        .accessibilityLabel("\(palette.name) colors")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -561,8 +598,12 @@ private struct DelayedConnectingHint: View {
 }
 
 private struct SilenceHint: View {
+    /// The one app being followed, if it isn't the whole system.
+    let appName: String?
+
     var body: some View {
-        Label("Play something — the visualizer follows your speakers", systemImage: "music.note")
+        Label(appName.map { "Waiting for \($0) to play something" }
+                ?? "Play something — the visualizer follows your speakers", systemImage: "music.note")
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -629,6 +670,7 @@ private struct PermissionCard: View {
 private struct FailureView: View {
     let title: String
     let message: String
+    var retry: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -642,6 +684,8 @@ private struct FailureView: View {
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 180)
+            .fixedSize(horizontal: false, vertical: true)
+            if let retry { Button("Try Again", action: retry).buttonStyle(.borderedProminent) }
         }
         .padding(24)
         .frame(maxWidth: 520)

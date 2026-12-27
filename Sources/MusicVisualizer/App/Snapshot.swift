@@ -32,6 +32,12 @@ enum Snapshot {
         write(ContentView(engine: engine), size: CGSize(width: 1320, height: 800),
               to: "\(directory)/ui-song.png")
 
+        for (name, text) in [("mode", "Horizon"), ("auto", engine.autoCycleDescription)] {
+            engine.announce(text)
+            write(ContentView(engine: engine, controlsVisible: false), size: CGSize(width: 720, height: 460),
+                  to: "\(directory)/ui-notice-\(name).png")
+        }
+
         // Every explanation at its real width, so the copy can be proofread in place.
         let explanations: [(String, String)] = [
             ("Motion", HelpText.motion), ("Look", HelpText.look), ("Shift colors", HelpText.shiftColors),

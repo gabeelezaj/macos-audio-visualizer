@@ -23,7 +23,7 @@ final class VisualizerApplication: NSApplication {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     /// For testing: `VISUALIZER_SETTINGS=<name>` keeps settings apart from the real ones.
     private let engine = VisualizerEngine(
         defaults: ProcessInfo.processInfo.environment["VISUALIZER_SETTINGS"].flatMap(UserDefaults.init(suiteName:)) ?? .standard)
@@ -75,10 +75,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Returns true when the key was consumed.
     private func handle(_ event: NSEvent) -> Bool {
+        // Holding a key down should act once, not flicker full screen on and off.
+        if event.isARepeat { return true }
+
         switch event.keyCode {
-        case 123: engine.cycleMode(by: -1); return true    // left arrow
-        case 124: engine.cycleMode(by: 1); return true     // right arrow
-        case 49: engine.cycleMode(by: 1); return true      // space
+        case 123: engine.cycleMode(by: -1); announceMode(); return true    // left arrow
+        case 124, 49: engine.cycleMode(by: 1); announceMode(); return true // right arrow, space
         case 53 where engine.isFullScreen: window.toggleFullScreen(nil); return true    // escape
         default: break
         }
@@ -88,14 +90,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               characters.count == 1, let key = characters.first else { return false }
         if let mode = VisualMode.forShortcut(key) {
             engine.mode = mode
+            announceMode()
             return true
         }
 
         switch characters {
         case "f": window.toggleFullScreen(nil); return true
-        case "c": engine.cyclePalette(); return true
-        case "r": engine.randomize(); return true
-        case "a": engine.toggleAutoCycle(); return true
+        case "c": nextPalette(); return true
+        case "r": shuffle(); return true
+        case "a": toggleAutoCycle(); return true
         case "s": toggleSettings(); return true
         default: return false
         }
@@ -160,13 +163,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
-        if let mode = VisualMode(rawValue: sender.tag) { engine.mode = mode }
+        if let mode = VisualMode(rawValue: sender.tag) { engine.mode = mode; announceMode() }
+    }
+
+    private func announceMode() { engine.announce(engine.mode.title) }
+
+    /// Keeps the menu's checkmarks in step with the settings.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(selectMode(_:)): item.state = item.tag == engine.mode.rawValue ? .on : .off
+        case #selector(toggleAutoCycle): item.state = engine.autoCycleInterval != 0 ? .on : .off
+        case #selector(toggleSettings): item.state = engine.showsSettings ? .on : .off
+        default: break
+        }
+        return true
     }
 
     @objc private func toggleSettings() { engine.showsSettings.toggle() }
-    @objc private func nextPalette() { engine.cyclePalette() }
-    @objc private func shuffle() { engine.randomize() }
-    @objc private func toggleAutoCycle() { engine.toggleAutoCycle() }
+    @objc private func nextPalette() {
+        engine.cyclePalette()
+        engine.announce("\(engine.palette.name) colors")
+    }
+    @objc private func shuffle() {
+        engine.randomize()
+        engine.announce("\(engine.mode.title), \(engine.palette.name) colors")
+    }
+    @objc private func toggleAutoCycle() {
+        engine.toggleAutoCycle()
+        engine.announce(engine.autoCycleDescription)
+    }
 }
 
 // Offscreen render of the controls, used to review UI changes.

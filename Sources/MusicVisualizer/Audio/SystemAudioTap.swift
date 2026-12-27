@@ -33,14 +33,18 @@ final class SystemAudioTap: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private let ioQueue = DispatchQueue(label: "com.visualizer.audio.io", qos: .userInteractive)
 
-    /// Called on a background queue whenever the default output device changes.
-    var onDefaultDeviceChange: (() -> Void)?
+    /// Called on a background queue when the default output device, or its sample rate, changes.
+    var onDeviceChange: (() -> Void)?
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var rateListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
 
     // MARK: - Lifecycle
 
     func start(target: Target) throws {
         stop()
+        // Before anything that can fail: with no speakers connected, the device that turns
+        // up later is what gets us going again.
+        installDefaultDeviceListener()
 
         let outputDevice = try AudioObjectID.defaultOutputDevice()
         guard outputDevice.isValid else { throw AudioError.noOutputDevice }
@@ -53,7 +57,9 @@ final class SystemAudioTap: @unchecked Sendable {
         case .entireSystem:
             description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         case .processes(let objects):
-            description = CATapDescription(stereoMixdownOfProcesses: objects)
+            // Helpers come and go; naming one that has quit would fail the whole tap.
+            let alive = Set(AudioObjectID.allAudioProcesses())
+            description = CATapDescription(stereoMixdownOfProcesses: objects.filter(alive.contains))
         }
         description.name = "Music Visualizer Tap"
         description.uuid = UUID()
@@ -118,12 +124,12 @@ final class SystemAudioTap: @unchecked Sendable {
         }
 
         routeDescription = "tap \(tapID) → aggregate \(aggregateID) on \(outputDevice.deviceName) [\(outputUID)]"
-        installDefaultDeviceListener()
+        installRateListener(on: outputDevice)
         isRunning = true
     }
 
     func stop() {
-        removeDefaultDeviceListener()
+        removeListeners()
         if aggregateID.isValid, let ioProcID {
             AudioDeviceStop(aggregateID, ioProcID)
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
@@ -152,17 +158,37 @@ final class SystemAudioTap: @unchecked Sendable {
     private func installDefaultDeviceListener() {
         var address = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.onDefaultDeviceChange?()
+            self?.onDeviceChange?()
         }
         deviceListenerBlock = block
         AudioObjectAddPropertyListenerBlock(.system, &address, ioQueue, block)
     }
 
-    private func removeDefaultDeviceListener() {
-        guard let deviceListenerBlock else { return }
-        var address = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
-        AudioObjectRemovePropertyListenerBlock(.system, &address, ioQueue, deviceListenerBlock)
-        self.deviceListenerBlock = nil
+    /// The same device can change rate: Bluetooth headphones drop to a call-quality one as
+    /// soon as something uses their microphone, which would shift every frequency band.
+    private func installRateListener(on device: AudioObjectID) {
+        func currentRate() -> Double? { try? device.read(kAudioDevicePropertyNominalSampleRate, default: 0.0) }
+        let initialRate = currentRate()
+        var address = AudioObjectID.address(kAudioDevicePropertyNominalSampleRate)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            // Starting the tap can itself re-announce the rate; only react to a new one.
+            if let rate = currentRate(), rate != initialRate { self?.onDeviceChange?() }
+        }
+        rateListener = (device, block)
+        AudioObjectAddPropertyListenerBlock(device, &address, ioQueue, block)
+    }
+
+    private func removeListeners() {
+        if let deviceListenerBlock {
+            var address = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
+            AudioObjectRemovePropertyListenerBlock(.system, &address, ioQueue, deviceListenerBlock)
+            self.deviceListenerBlock = nil
+        }
+        if let rateListener {
+            var address = AudioObjectID.address(kAudioDevicePropertyNominalSampleRate)
+            AudioObjectRemovePropertyListenerBlock(rateListener.device, &address, ioQueue, rateListener.block)
+            self.rateListener = nil
+        }
     }
 }
 

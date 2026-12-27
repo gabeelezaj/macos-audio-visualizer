@@ -68,9 +68,11 @@ final class AudioRingBuffer: @unchecked Sendable {
     }
 
     /// Copies the most recent `count` frames of both channels in chronological order.
+    /// Returns `framesWritten` at that moment, so a reader can tell new audio from old.
+    @discardableResult
     func readLatest(left leftDestination: UnsafeMutablePointer<Float>,
                     right rightDestination: UnsafeMutablePointer<Float>,
-                    count: Int) {
+                    count: Int) -> Int {
         let n = min(count, capacity)
         os_unfair_lock_lock(lock)
         let start = ((writeIndex - n) % capacity + capacity) % capacity
@@ -81,12 +83,14 @@ final class AudioRingBuffer: @unchecked Sendable {
             (leftDestination + firstChunk).update(from: left, count: n - firstChunk)
             (rightDestination + firstChunk).update(from: right, count: n - firstChunk)
         }
+        let written = totalFrames
         os_unfair_lock_unlock(lock)
 
         if count > n {
             (leftDestination + n).update(repeating: 0, count: count - n)
             (rightDestination + n).update(repeating: 0, count: count - n)
         }
+        return written
     }
 
     func clear() {

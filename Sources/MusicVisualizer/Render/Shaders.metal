@@ -14,7 +14,7 @@ struct Uniforms {
     float beatPhase;
     float tempoPhase;      // continuous, one unit per beat at the tracked tempo
     float bpm;             // 0 until a tempo is established
-    float pad0;
+    float road;            // Horizon's rows passing underneath, 0...1
     float trail;
     float hue;
     float edrScale;
@@ -395,7 +395,7 @@ fragment float4 grid_fragment(VertexOut in [[stage_in]],
 
         float size = u.resolution.y / 720.0;
         float lineWidth = size * (0.8 + depth * 4.0);
-        float rows = pixelLine(z * 1.6 + u.travel * 1.5, zPerPixel * 1.6, lineWidth);
+        float rows = pixelLine(z * 1.6 + u.road, zPerPixel * 1.6, lineWidth);
         float columns = pixelLine(x * 1.6 + 0.5, xPerPixel * 1.6, lineWidth);
 
         // Distance is time: the far edge shows the sound playing now, and it reaches
@@ -414,7 +414,7 @@ fragment float4 grid_fragment(VertexOut in [[stage_in]],
         float lines = max(rows, columns);
         color += tint * lines * (0.24 + pulse * 1.7) * fade;
         // Light spills off the lines onto the ground as the sound passes over it.
-        float2 cell = abs(fract(float2(x * 1.6 + 0.5, z * 1.6 + u.travel * 1.5) + 0.5) - 0.5);
+        float2 cell = abs(fract(float2(x * 1.6 + 0.5, z * 1.6 + u.road) + 0.5) - 0.5);
         float spill = exp(-min(cell.x, cell.y) * 9.0) * smoothstep(0.5, 0.05, zPerPixel * 1.6);
         color += tint * (spill * (0.03 + pulse * 0.42) + pulse * 0.10) * fade;
 

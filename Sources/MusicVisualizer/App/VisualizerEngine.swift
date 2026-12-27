@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreAudio
 import Foundation
+import QuartzCore
 
 /// The numbers that change many times a second.
 ///
@@ -45,6 +46,8 @@ final class VisualizerEngine: ObservableObject {
     @Published private(set) var announcedTrack: Track?
     /// The player refused to hand over its artwork (Privacy ▸ Automation).
     @Published private(set) var artworkDenied = false
+    /// What a key press just did, for when the controls that would show it are hidden.
+    @Published private(set) var notice: String?
     let readings = LiveReadings()
 
     @Published var source: Source = .entireSystem {
@@ -55,6 +58,7 @@ final class VisualizerEngine: ObservableObject {
             guard mode != oldValue else { return }
             renderer?.mode = mode
             applyLook()
+            restartAutoCycle()          // a visualization just picked gets its full turn
             save()
         }
     }
@@ -82,8 +86,14 @@ final class VisualizerEngine: ObservableObject {
     @Published var showsSettings = false { didSet { save() } }
     /// Seconds between automatic mode changes; 0 is off, see also `cycleOnTrackChange`.
     @Published var autoCycleInterval: Double = 0 {
-        didSet { restartAutoCycle(); save() }
+        didSet {
+            if autoCycleInterval != 0 { preferredAutoCycle = autoCycleInterval }
+            restartAutoCycle()
+            save()
+        }
     }
+    /// What the `A` key turns back on.
+    private var preferredAutoCycle = 30.0
 
     /// Set by the window: readouts nobody can see aren't worth redrawing.
     var controlsVisible = true
@@ -106,13 +116,16 @@ final class VisualizerEngine: ObservableObject {
     private var meterTimer: Timer?
     private var autoCycleTimer: Timer?
     private var announcementTimer: Timer?
+    private var noticeTimer: Timer?
     private var autoCycleCount = 0
     /// When an automatic switch came due; it then waits briefly for a beat to land on.
     private var switchDueSince: Date?
     private var permissionHintDismissed = false
-    private var followedAppName = ""
-    private var followedObjects: [AudioObjectID] = []
+    /// The single app being captured, as last seen; nil while following everything.
+    private var followed: AudioApp?
     private var displayAwakeToken: NSObjectProtocol?
+    var keepsDisplayAwake: Bool { displayAwakeToken != nil }
+    private var lastFrameTime = 0.0
     private var lastFrame = AudioFrame.empty(bands: SpectrumAnalyzer.bandCount,
                                              waveform: SpectrumAnalyzer.waveformCount)
 
@@ -126,7 +139,7 @@ final class VisualizerEngine: ObservableObject {
         applyMotion()
         analyzer.idleAnimation = idleAnimation
 
-        tap.onDefaultDeviceChange = { [weak self] in
+        tap.onDeviceChange = { [weak self] in
             // Speakers → headphones swaps the device out from under the tap.
             Task { @MainActor in self?.scheduleRestart() }
         }
@@ -137,7 +150,10 @@ final class VisualizerEngine: ObservableObject {
             self.albumPalette = stops.map { Palette(id: Palette.albumID, name: "Album", stops: $0) }
             self.applyPalette()
         }
-        nowPlaying.onAccessDenied = { [weak self] in self?.artworkDenied = true }
+        nowPlaying.onAccessDenied = { [weak self] in
+            // The answer can arrive after album colors were switched off again.
+            if let self, self.usesAlbumColors { self.artworkDenied = true }
+        }
     }
 
     func attach(renderer: Renderer) {
@@ -159,13 +175,19 @@ final class VisualizerEngine: ObservableObject {
     /// Called from the render loop on the main thread, once per displayed frame.
     nonisolated func nextFrame(deltaTime: Float) -> AudioFrame {
         MainActor.assumeIsolated {
-            lastFrame = analyzer.analyze(ring: tap.ring, deltaTime: deltaTime)
+            show(analyzer.analyze(ring: tap.ring, deltaTime: deltaTime), at: CACurrentMediaTime())
             if let due = switchDueSince, lastFrame.beat == 1 || Date().timeIntervalSince(due) > 2 {
                 switchDueSince = nil
                 performAutoSwitch()
             }
             return lastFrame
         }
+    }
+
+    /// Records the frame on screen, which is what the readouts describe.
+    func show(_ frame: AudioFrame, at time: Double) {
+        lastFrame = frame
+        lastFrameTime = time
     }
 
     // MARK: - Capture control
@@ -175,7 +197,8 @@ final class VisualizerEngine: ObservableObject {
         pendingRestart?.cancel()
         captureRequest += 1
         let request = captureRequest
-        let target = captureTarget()
+        followed = Self.appToFollow(source: source, available: availableApps, previous: followed)
+        let target: SystemAudioTap.Target = followed.map { .processes($0.objects) } ?? .entireSystem
         status = .starting
         permissionHintDismissed = false
         startTimers()
@@ -200,12 +223,19 @@ final class VisualizerEngine: ObservableObject {
         }
     }
 
-    private func captureTarget() -> SystemAudioTap.Target {
-        guard case .app(let id) = source,
-              let app = availableApps.first(where: { $0.id == id }) else { return .entireSystem }
-        followedAppName = app.name
-        followedObjects = app.objects
-        return .processes(app.objects)
+    /// The app to capture for a source, or nil for the whole system.
+    ///
+    /// Only apps making sound are listed as available, so a paused one is followed from
+    /// memory. Otherwise plugging in headphones while paused would quietly switch to
+    /// capturing everything.
+    static func appToFollow(source: Source, available: [AudioApp], previous: AudioApp?) -> AudioApp? {
+        guard case .app(let id) = source else { return nil }
+        let known = previous?.id == id ? previous : nil
+        guard var app = available.first(where: { $0.id == id }) else { return known }
+        // Keep helpers that have gone quiet: a browser tab that resumes is then already
+        // covered, instead of interrupting the picture with a restart.
+        app.objects = Set(app.objects).union(known?.objects ?? []).sorted()
+        return app
     }
 
     /// Plugging in headphones fires several device changes in a row; act on the last.
@@ -221,7 +251,7 @@ final class VisualizerEngine: ObservableObject {
     func stop() {
         pendingRestart?.cancel()
         captureRequest += 1
-        for timer in [appRefreshTimer, meterTimer, autoCycleTimer, announcementTimer] { timer?.invalidate() }
+        for timer in [appRefreshTimer, meterTimer, autoCycleTimer, announcementTimer, noticeTimer] { timer?.invalidate() }
         keepDisplayAwake(false)
         status = .idle
         // Give the tap a moment to close cleanly, but never let a stuck one block quitting.
@@ -253,14 +283,19 @@ final class VisualizerEngine: ObservableObject {
         meterTimer = meter
     }
 
-    private func updateReadings() {
+    func updateReadings(now: Double = CACurrentMediaTime()) {
+        // Nothing is drawn while the window is covered, minimised or on another desktop, so
+        // the last frame says nothing about now. Trusting it kept the display awake for good
+        // after switching away from full screen mid-song.
+        guard now - lastFrameTime < 1 else { keepDisplayAwake(false); return }
         let frame = lastFrame
         if frame.isSilent != isSilent { isSilent = frame.isSilent }
 
         // macOS does not fail tap creation when the grant is missing — it silently
         // feeds zeros. The only way to tell that apart from "nothing is playing" is
-        // to notice that some other process *is* pushing audio to the speakers.
-        let suspicious = status == .running && frame.isDigitalSilence
+        // to notice that some other process *is* pushing audio to the speakers. Having heard
+        // anything at all settles it: a paused browser also counts as "pushing audio".
+        let suspicious = status == .running && frame.isDigitalSilence && !analyzer.hasHeardAudio
             && !availableApps.isEmpty && source == .entireSystem
         if !suspicious { permissionHintDismissed = permissionHintDismissed && frame.isDigitalSilence }
         let suspects = suspicious && !permissionHintDismissed
@@ -310,8 +345,8 @@ final class VisualizerEngine: ObservableObject {
         guard case .app(let id) = source else { return }
         if let app = apps.first(where: { $0.id == id }) {
             // Browsers start a new helper per tab; follow it, or the picture goes still.
-            if !Set(app.objects).isSubset(of: followedObjects) { start() }
-        } else if allProcesses.isDisjoint(with: followedObjects) {
+            if !Set(app.objects).isSubset(of: followed?.objects ?? []) { start() }
+        } else if allProcesses.isDisjoint(with: followed?.objects ?? []) {
             // Merely paused apps stay selected. This one has quit.
             source = .entireSystem
         }
@@ -319,7 +354,12 @@ final class VisualizerEngine: ObservableObject {
 
     var sourceLabel: String {
         guard case .app(let id) = source else { return "All system audio" }
-        return availableApps.first { $0.id == id }?.name ?? followedAppName
+        return availableApps.first { $0.id == id }?.name ?? followed?.name ?? "One app"
+    }
+
+    /// Set while one app is picked, for wording that shouldn't promise the whole system.
+    var followedAppName: String? {
+        if case .app = source { sourceLabel } else { nil }
     }
 
     /// In full screen with music on, nobody is touching the mouse, so macOS would dim
@@ -334,7 +374,26 @@ final class VisualizerEngine: ObservableObject {
         }
     }
 
-    // MARK: - Songs
+    // MARK: - Announcements
+
+    /// Confirms a key press for a moment. Shown only while the controls are hidden.
+    func announce(_ text: String) {
+        notice = text
+        noticeTimer?.invalidate()
+        noticeTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.notice = nil }
+        }
+    }
+
+    var autoCycleDescription: String {
+        switch autoCycleInterval {
+        case 0: "Auto-switch off"
+        case Self.cycleOnTrackChange: "Auto-switch with each new song"
+        case 60: "Auto-switch every minute"
+        case let seconds where seconds > 60: "Auto-switch every \(Int(seconds / 60)) minutes"
+        default: "Auto-switch every \(Int(autoCycleInterval)) seconds"
+        }
+    }
 
     private func trackChanged(to track: Track) {
         if autoCycleInterval == Self.cycleOnTrackChange { switchDueSince = Date() }
@@ -399,12 +458,12 @@ final class VisualizerEngine: ObservableObject {
 
     func randomize() {
         mode = VisualMode.allCases.filter { $0 != mode }.randomElement() ?? .aurora
-        if !usesAlbumColors { paletteIndex = Int.random(in: 0..<Palette.all.count) }
+        if !usesAlbumColors { paletteIndex = Palette.all.indices.filter { $0 != paletteIndex }.randomElement() ?? 0 }
     }
 
-    /// Flips auto-cycle between off and a sensible default interval.
+    /// Flips auto-cycle between off and the interval last used.
     func toggleAutoCycle() {
-        autoCycleInterval = autoCycleInterval != 0 ? 0 : 30
+        autoCycleInterval = autoCycleInterval != 0 ? 0 : preferredAutoCycle
     }
 
     private func restartAutoCycle() {

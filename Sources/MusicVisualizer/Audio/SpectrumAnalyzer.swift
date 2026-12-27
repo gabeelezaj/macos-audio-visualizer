@@ -169,6 +169,11 @@ final class SpectrumAnalyzer {
     private var beatPhase: Float = 0
     private var silentTime: Float = 0
     private var digitalSilenceTime: Float = 0
+    private var framesSeen = -1
+    private var stalledTime: Float = 0
+    /// Whether anything but bit-exact silence has ever arrived. Once it has, macOS is
+    /// clearly letting us listen.
+    private(set) var hasHeardAudio = false
 
     // Tempo tracking
     private static let envelopeRate: Float = 100
@@ -280,7 +285,16 @@ final class SpectrumAnalyzer {
         let dt = min(0.1, max(1.0 / 240, deltaTime))
         analysisTime += dt
 
-        ring.readLatest(left: leftChannel.samples, right: rightChannel.samples, count: fftSize)
+        let written = ring.readLatest(left: leftChannel.samples, right: rightChannel.samples, count: fftSize)
+        // When the output device stops, so do the callbacks, leaving the last notes in the
+        // ring. Reading them forever would freeze the picture mid-song. The longest device
+        // buffers last under 0.1 s, so a longer gap means nothing is playing.
+        stalledTime = written == framesSeen ? stalledTime + dt : 0
+        framesSeen = written
+        if stalledTime > 0.25 {
+            leftChannel.samples.update(repeating: 0, count: fftSize)
+            rightChannel.samples.update(repeating: 0, count: fftSize)
+        }
 
         let leftBuffer = UnsafeBufferPointer(start: leftChannel.samples, count: fftSize)
         let rightBuffer = UnsafeBufferPointer(start: rightChannel.samples, count: fftSize)
@@ -311,7 +325,9 @@ final class SpectrumAnalyzer {
         silentTime = rms < 2e-5 ? silentTime + dt : 0
         let isSilent = silentTime > 1.5
 
-        digitalSilenceTime = leftRMS == 0 && rightRMS == 0 ? digitalSilenceTime + dt : 0
+        let isDigitallySilent = leftRMS == 0 && rightRMS == 0
+        digitalSilenceTime = isDigitallySilent ? digitalSilenceTime + dt : 0
+        if !isDigitallySilent { hasHeardAudio = true }
 
         leftChannel.transform(window: window, fft: fft)
         rightChannel.transform(window: window, fft: fft)

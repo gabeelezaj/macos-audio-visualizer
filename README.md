@@ -64,12 +64,13 @@ Each has a small `?` to hover for an explanation.
 | `⌘Q` | Quit |
 
 Controls fade out after a few seconds of no mouse movement, and the cursor hides
-with them.
+with them. Keys still work then, and a short label says what each one did.
 
 ## Other things it does
 
 - **Auto-switch.** Pick an interval, or "each new song", and it drifts to a different
   visualization on its own. Switches wait for a beat, and the palette changes every third.
+  Picking a visualization yourself restarts the interval, so it gets a full turn.
 - **Song titles.** Title and artist appear briefly when a song starts in Music or Spotify.
   Both apps broadcast this, so it needs no permission.
 - **Album colors.** Artwork isn't broadcast, so choosing the music-note swatch makes macOS
@@ -147,7 +148,8 @@ Two more modes work without opening a window or touching your settings:
 
 - `--render <directory>` feeds synthetic music through every visualization, writes a PNG
   of each with its GPU time at 4K, and checks settings (including upgrades from older
-  versions), cover-color extraction and the auto-quality logic. It exits non-zero if a check fails.
+  versions), cover-color extraction, the auto-quality logic, single-app capture, display sleep,
+  and recovery from stalled or invalid audio. It exits non-zero if a check fails.
 - `--snapshot <directory>` renders the controls and every help explanation to PNGs. It
   uses an offscreen window because SwiftUI's `ImageRenderer` draws sliders, pickers and
   `.ultraThinMaterial` as placeholder artwork, which is most of this interface.
@@ -158,7 +160,8 @@ and resolution, and `VISUALIZER_SETTINGS=<name>` keeps settings separate from yo
 Three things that look like bugs but aren't:
 
 - **Zero IO callbacks while nothing is playing.** The aggregate device only clocks
-  while the output device is active. Play something and callbacks appear.
+  while the output device is active. Play something and callbacks appear. When they stop
+  mid-song, the app treats the gap as silence rather than redrawing the last notes.
 - **Callbacks arriving full of bit-exact zeros.** macOS does not fail tap creation
   when the audio-recording grant is missing — it silently feeds silence. The app
   detects this (silence while another app is demonstrably playing) and says so.

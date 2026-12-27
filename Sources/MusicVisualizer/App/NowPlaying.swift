@@ -68,13 +68,16 @@ final class NowPlaying {
     }
 
     private func requestArtwork() {
-        let player = track?.player ?? .music
-        // Never address a player that isn't open: the question itself would launch it.
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: player.rawValue).isEmpty else {
+        generation += 1
+        // Until a song is announced, ask whichever player is open. Never address one that
+        // isn't: the question itself would launch it.
+        let candidates = track.map { [$0.player] } ?? [.music, .spotify]
+        guard let player = candidates.first(where: {
+            !NSRunningApplication.runningApplications(withBundleIdentifier: $0.rawValue).isEmpty
+        }) else {
             onArtwork?(nil)
             return
         }
-        generation += 1
         let current = generation
         scriptQueue.async { [weak self] in
             var result = Self.fetchArtwork(from: player)

@@ -16,7 +16,7 @@ struct Uniforms {
     var beatPhase: Float = 0
     var tempoPhase: Float = 0
     var bpm: Float = 0
-    var pad0: Float = 0
+    var road: Float = 0
     var trail: Float = 0
     var hue: Float = 0
     var edrScale: Float = 1
@@ -120,6 +120,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var historyIndex = 0
     /// Trails from before a resize, waiting to be copied into the new targets.
     private var carriedHistory: MTLTexture?
+    /// New textures hold whatever was in that memory before; the first trails start black.
+    private var historyIsBlank = true
     private var renderSize = CGSize(width: 1, height: 1)
     private var drawableSize = CGSize(width: 1, height: 1)
 
@@ -150,6 +152,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var easedBeatPhase: Float = 0
     private var lastBeatPhase: Float = 0
     private var paletteStops = Palette.all[0].stops
+    private var easedTrail: Float = 0
 
     // MARK: - Settings (written from the UI thread)
     var mode: VisualMode = .aurora {
@@ -237,8 +240,10 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         super.init()
 
-        precondition(MemoryLayout<Uniforms>.stride == 160, "Uniforms layout drifted from the shader")
-        precondition(MemoryLayout<CompositeUniforms>.stride == 32, "CompositeUniforms layout drifted from the shader")
+        // Not `precondition`: release builds are compiled with -Ounchecked, which drops those.
+        guard MemoryLayout<Uniforms>.stride == 160, MemoryLayout<CompositeUniforms>.stride == 32 else {
+            throw RendererError.shaderCompilation("The uniforms no longer match the layout in Shaders.metal.")
+        }
         clearSpectrogram()
         _ = try scenePipeline(for: mode)
     }
@@ -284,6 +289,15 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func beginTransition(from previous: VisualMode) {
         guard previous != mode else { return }
+        // Switching again mid-dissolve has to continue from what's on screen, or it jumps.
+        if transition < 1, let fading = outgoingMode {
+            if fading == mode {                 // straight back: run the same dissolve in reverse
+                outgoingMode = previous
+                transition = 1 - transition
+                return
+            }
+            if transition < 0.5 { transition = 0; return }      // still mostly the older picture
+        }
         outgoingMode = previous
         transition = 0
     }
@@ -303,7 +317,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         let height = max(1, Int((size.height * CGFloat(renderScale)).rounded()))
         if sceneTextures.count == 2, Int(renderSize.width) == width, Int(renderSize.height) == height { return }
         renderSize = CGSize(width: width, height: height)
-        if historyTextures.count == 2 { carriedHistory = historyTextures[historyIndex] }
+        // Resizing can happen several times between frames. Only the first of those still has
+        // a picture in it; the rest were never drawn to.
+        if historyTextures.count == 2, carriedHistory == nil, !historyIsBlank {
+            carriedHistory = historyTextures[historyIndex]
+        }
 
         func target(_ width: Int, _ height: Int) -> MTLTexture? {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -316,6 +334,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         historyTextures = (0..<2).compactMap { _ in target(width, height) }
         bloomTextures = (1...Self.bloomLevels).compactMap { target(width >> $0, height >> $0) }
         historyIndex = 0
+        historyIsBlank = true
     }
 
     // MARK: - Frame
@@ -380,6 +399,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Trails are tuned at 60 fps; raising to the elapsed share of a 60 Hz frame
         // makes them last equally long at any refresh rate.
         let steps = Float(delta * 60)
+        // Eased, so leaving a mode with long trails doesn't cut them off mid-dissolve.
+        easedTrail += (trail - easedTrail) * (1 - exp(-Float(delta) / 0.2))
+        let trail = easedTrail
         var composite = CompositeUniforms(decay: pow(pow(max(0, trail), 0.6) * 0.95, steps),
                                           zoom: 0.004 * trail * steps,
                                           edrScale: uniforms.edrScale, time: uniforms.time,
@@ -394,7 +416,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             fullscreenPass(commandBuffer, into: historyTextures[historyIndex], pipeline: copyPipeline) {
                 $0.setFragmentTexture(source, index: 0)
             }
+        } else if historyIsBlank {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = historyTextures[historyIndex]
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            commandBuffer.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
         }
+        historyIsBlank = false
 
         // Pass 1 — the visualization(s). During a mode change both run, and the
         // trail pass blends them, so a switch dissolves instead of cutting.
@@ -533,6 +562,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms.time = Float(elapsed)
         uniforms.dt = dt
         uniforms.travel = Float(travel)
+        // Wrapped while still a Double. After a few hours `travel` is too large for a Float
+        // to move smoothly, and the lines nearest the viewer would judder.
+        uniforms.road = Float((travel * 1.5).truncatingRemainder(dividingBy: 1))
         uniforms.level = audio.level
         uniforms.bass = audio.bass
         uniforms.mid = audio.mid
@@ -625,6 +657,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func finishTransition() {
         outgoingMode = nil
         transition = 1
+        easedTrail = trail
+        historyIsBlank = true
         sceneTextures = []
         historyTextures = []
         carriedHistory = nil

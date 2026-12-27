@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Metal
+import MetalKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,6 +22,10 @@ enum RenderCheck {
             checkDragTargets()
             checkArtworkPalettes()
             checkQualityGovernor()
+            checkFollowedApp()
+            checkDisplaySleep()
+            checkAnalyzerRecovers()
+            try checkTrailsSurviveResizing()
             try renderModes(to: directory)
         } catch {
             print("FAILED: \(error.localizedDescription)")
@@ -197,6 +202,96 @@ enum RenderCheck {
         check("auto quality ignores a slowed-down GPU clock", throttled.changes == 0 && capped.changes == 0)
         check("auto quality settles under load", heavy.scale < 1 && heavy.changes <= 9,
               "scale \(heavy.scale) after \(heavy.changes) change(s)")
+    }
+
+    private static func checkFollowedApp() {
+        let music = AudioApp(id: "music", name: "Music", objects: [10])
+        let browser = AudioApp(id: "browser", name: "Browser", objects: [21])
+        func follow(_ id: String, _ available: [AudioApp], _ previous: AudioApp?) -> AudioApp? {
+            VisualizerEngine.appToFollow(source: .app(id), available: available, previous: previous)
+        }
+        check("a paused app is still the one followed", follow("music", [browser], music) == music)
+        check("switching apps forgets the old one", follow("browser", [browser], music) == browser)
+        check("quiet browser tabs stay covered",
+              follow("browser", [browser], AudioApp(id: "browser", name: "Browser", objects: [20]))?.objects == [20, 21])
+        check("the whole system follows no app",
+              VisualizerEngine.appToFollow(source: .entireSystem, available: [music], previous: music) == nil)
+    }
+
+    private static func checkDisplaySleep() {
+        let engine = VisualizerEngine(defaults: nil)
+        engine.isFullScreen = true
+        var frame = AudioFrame.empty(bands: 1, waveform: 1)
+        frame.isSilent = false
+        engine.show(frame, at: 100)
+        engine.updateReadings(now: 100.1)
+        let whilePlaying = engine.keepsDisplayAwake
+        engine.updateReadings(now: 130)         // covered: no new frames for half a minute
+        check("the display stays awake only while the picture is showing",
+              whilePlaying && !engine.keepsDisplayAwake)
+    }
+
+    /// Real capture is messier than a clean loop: devices stop mid-note, and a misbehaving
+    /// app can put NaN into the system mix.
+    private static func checkAnalyzerRecovers() {
+        let analyzer = SpectrumAnalyzer()
+        analyzer.idleAnimation = false
+        let ring = AudioRingBuffer()
+        let song = SyntheticSong()
+        func play(_ frames: Int) -> AudioFrame {
+            var frame = AudioFrame.empty(bands: 1, waveform: 1)
+            for _ in 0..<frames {
+                song.write(to: ring, frames: 800)
+                frame = analyzer.analyze(ring: ring, deltaTime: 1 / 60)
+            }
+            return frame
+        }
+        let playing = play(180)
+        check("music registers as music", !playing.isSilent && playing.level > 0.2, "level \(playing.level)")
+
+        // The device stops: nothing more is written, but the last notes are still in the ring.
+        var stopped = playing
+        for _ in 0..<240 { stopped = analyzer.analyze(ring: ring, deltaTime: 1 / 60) }
+        check("the picture settles when audio stops arriving", stopped.isSilent && stopped.level < 0.02,
+              "level \(stopped.level)")
+
+        let bad = [Float](repeating: .nan, count: 800)
+        ring.write(left: bad, right: bad, count: 800)
+        _ = analyzer.analyze(ring: ring, deltaTime: 1 / 60)
+        let after = play(180)
+        check("one burst of invalid samples isn't fatal",
+              after.level.isFinite && after.level > 0.2 && after.bass.isFinite && after.stereoWidth.isFinite
+              && after.spectrum.allSatisfy(\.isFinite) && after.waveformLeft.allSatisfy(\.isFinite), "level \(after.level)")
+    }
+
+    /// Dragging a window edge resizes several times between two frames.
+    private static func checkTrailsSurviveResizing() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw RendererError.noDevice }
+        /// Brightness of the first frame after resizing, with nothing new drawn into it.
+        func brightness(afterResizes sizes: [CGFloat]) throws -> Double {
+            let renderer = try Renderer(device: device, shaderSource: ShaderLoader.source(), pixelFormat: .rgba16Float)
+            renderer.quality = .full
+            renderer.mode = .vectorscope
+            renderer.finishTransition()
+            renderer.trail = 0.9
+            let analyzer = SpectrumAnalyzer(), ring = AudioRingBuffer(), song = SyntheticSong()
+            for _ in 0..<60 {
+                song.write(to: ring, frames: 800)
+                _ = renderer.renderOffscreen(analyzer.analyze(ring: ring, deltaTime: 1 / 60), delta: 1.0 / 60,
+                                             into: try makeTarget(device, 320, 180))
+            }
+            let view = MTKView(frame: .zero, device: device)
+            for width in sizes { renderer.mtkView(view, drawableSizeWillChange: CGSize(width: width, height: 180)) }
+            let target = try makeTarget(device, 400, 180)
+            let silence = AudioFrame.empty(bands: SpectrumAnalyzer.bandCount, waveform: SpectrumAnalyzer.waveformCount)
+            _ = renderer.renderOffscreen(silence, delta: 1.0 / 60, into: target)
+            var half = [Float16](repeating: 0, count: 400 * 180 * 4)
+            target.getBytes(&half, bytesPerRow: 400 * 8, from: MTLRegionMake2D(0, 0, 400, 180), mipmapLevel: 0)
+            return half.reduce(0) { $0 + Double($1) } / Double(half.count)
+        }
+        let once = try brightness(afterResizes: [400]), often = try brightness(afterResizes: [350, 380, 400])
+        check("trails survive a fast resize", abs(once - often) < once * 0.05,
+              String(format: "%.4f and %.4f", once, often))
     }
 
     // MARK: - Pictures
